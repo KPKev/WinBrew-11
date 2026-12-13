@@ -28,5 +28,16 @@ int main() {
   assert(!write("FAKE78099\n", &error) && list.writes == 4);
   list.available = false;
   assert(!write("FAKE78099\n", &error) && list.writes == 4);
+  list.available = true;
+  list.value = "FAKE78003\nFAKE78099\n";
+  auto remove = MakeTitleListRemover(list);
+  assert(!remove("FAKE78003\nFAKE78099", &error) && list.writes == 4);
+  list.concurrent = true;
+  assert(!remove("FAKE78003", &error) && error.find("changed") != std::string::npos);
+  list.concurrent = false;
+  assert(remove("FAKE78003", &error) && list.value == "FAKE78004\nFAKE78099\n");
+  assert(remove("FAKE78003", &error) && list.value == "FAKE78004\nFAKE78099\n");
+  list.value = "FAKE78004";
+  assert(!remove("FAKE78004", &error) && list.value == "FAKE78004");
   std::puts("PASS: title-list updates preserve existing entries and refuse concurrent or invalid changes");
 }

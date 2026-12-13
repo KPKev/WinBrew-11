@@ -36,10 +36,10 @@ bool ValidTitle(const std::string& title) {
 bool Same(const UninstallJournal::Entry& a, const UninstallJournal::Entry& b) {
   return a.phase == b.phase && a.app == b.app && a.operation == b.operation && a.root_device == b.root_device &&
          a.root_inode == b.root_inode && a.title == b.title && a.reinstall == b.reinstall && a.account == b.account &&
-         a.registry_before == b.registry_before;
+         a.registry_before == b.registry_before && a.home_delete == b.home_delete;
 }
 playden::Bytes Encode(const UninstallJournal::Entry& e, std::uint64_t parent_device, std::uint64_t parent_inode) {
-  const auto text = std::string("1 ") + std::to_string(static_cast<unsigned>(e.phase)) + " " +
+  const auto text = std::string(e.home_delete ? "2 " : "1 ") + std::to_string(static_cast<unsigned>(e.phase)) + " " +
       std::to_string(e.app) + " " + e.operation + " " + std::to_string(parent_device) + " " +
       std::to_string(parent_inode) + " " + std::to_string(e.root_device) + " " + std::to_string(e.root_inode) +
       " " + e.title + " " + (e.reinstall ? "1 " : "0 ") + std::to_string(e.account) + " " + Hex(e.registry_before) + "\n";
@@ -82,10 +82,10 @@ UninstallJournal::Entry UninstallJournal::Read() const {
   if (!number(fields[0], version) || !number(fields[1], phase) || !number(fields[2], e.app) ||
       !number(fields[4], pd) || !number(fields[5], pi) || !number(fields[6], e.root_device) ||
       !number(fields[7], e.root_inode) || !number(fields[9], reinstall) || !number(fields[10], e.account) ||
-      version != 1 || phase < 1 || phase > 7 || !e.app || !ValidUninstallOperation(e.operation) || !e.root_inode ||
+      (version != 1 && version != 2) || (version == 2 && (reinstall || e.account)) || phase < 1 || phase > 7 || (phase > 5 && !reinstall) || !e.app || !ValidUninstallOperation(e.operation) || !e.root_inode ||
       pd != device || pi != inode || e.root_device != device || !ValidTitle(e.title) || reinstall > 1 || (reinstall && !e.account) ||
       !Unhex(std::string(fields[11]), e.registry_before) || !PlanInstalledRegistryRow(e.app, e.registry_before)) return {};
-  e.phase = static_cast<Phase>(phase); e.reinstall = reinstall == 1;
+  e.phase = static_cast<Phase>(phase); e.reinstall = reinstall == 1; e.home_delete = version == 2;
   const auto encoded = Encode(e, device, inode);
   if (std::string(encoded.begin(), encoded.end()) != text) return {};
   return e;
@@ -94,7 +94,7 @@ bool UninstallJournal::Begin(const Entry& entry) {
   const auto uid = playden::ps5::HoldEffectiveUid();
   std::uint64_t device = 0, inode = 0; struct stat root{};
   if (entry.phase != Phase::intent || !entry.app || !ValidUninstallOperation(entry.operation) || !ValidTitle(entry.title) || (entry.reinstall && !entry.account) ||
-      entry.registry_before.size() > kMaxRegistry || !PlanInstalledRegistryRow(entry.app, entry.registry_before) ||
+      (entry.home_delete && (entry.reinstall || entry.account)) || entry.registry_before.size() > kMaxRegistry || !PlanInstalledRegistryRow(entry.app, entry.registry_before) ||
       Read().phase != Phase::absent || !ParentIdentity(device, inode) ||
       !games_.InspectChild(std::to_string(entry.app), &root) || !S_ISDIR(root.st_mode) ||
       root.st_dev != device || root.st_dev != entry.root_device || root.st_ino != entry.root_inode || root.st_uid != geteuid()) return false;

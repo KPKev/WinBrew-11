@@ -53,6 +53,9 @@ class UiAdapter final : public SteamUi {
   bool check_backend_updates() override;
   bool install_backend_update() override;
   std::function<bool()> backend_restart_action(bool rollback = false) override;
+  WinBrewRemovalStatus winbrew_removal_status() const override;
+  bool prepare_winbrew_removal() override;
+  void attach_winbrew_removal(std::function<WinBrewRemovalStatus()> status, std::function<bool()> prepare);
   // Coordinator and its exclusive service must outlive this adapter.
   bool attach_downloads(DownloadCoordinator* downloads);
   // Only a successfully frozen coordinator can be detached for the
@@ -101,6 +104,9 @@ class UiAdapter final : public SteamUi {
  private:
   bool backend_maintenance_idle() const;
   std::shared_ptr<BackendUpdateProvider> backend_updates_;
+  std::function<WinBrewRemovalStatus()> winbrew_removal_status_;
+  std::function<bool()> winbrew_removal_prepare_;
+  std::string winbrew_removal_error_;
   bool owns(std::uint32_t) const;
   bool cloud_choice_current(std::uint32_t) const;
   bool has_job(std::uint32_t) const;

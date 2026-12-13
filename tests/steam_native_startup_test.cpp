@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "../src/steam_integration/native_startup.hpp"
+#include "../src/steam_integration/native_paths.hpp"
+#include "../src/steam_integration/portable_game_migration.hpp"
 #include "../src/steam_integration/native_session.hpp"
 #include "../src/steam_integration/native_bridge.hpp"
 #include "../src/steam_ui.hpp"
@@ -26,17 +28,21 @@ struct FakeUi : ww::SteamUi {
 } fake_ui;
 }
 namespace ww::steam_integration {
-class NativeSession::Impl {};
+bool MigratePortableGames(const char*, int, int, const std::atomic<bool>&, const char*) { return false; }
+class NativeSession::Impl { public: bool games_ready = false; };
+bool NativeSession::HasGameStorage() const { return impl_->games_ready; }
 NativeSession::NativeSession(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 NativeSession::~NativeSession() { if (host_enabled) teardown.push_back(2); }
-std::unique_ptr<NativeSession> NativeSession::Create(const char*, int fd, const char*, int data_fd) {
+std::unique_ptr<NativeSession> NativeSession::Create(const char*, int fd, const char*, int data_fd, bool games_ready) {
   assert(fcntl(fd, F_GETFD) >= 0);
   if (data_fd >= 0) assert(fcntl(data_fd, F_GETFD) >= 0);
   std::unique_lock<std::mutex> lock(gate_mutex); entered = true; gate.notify_all();
   gate.wait(lock, [] { return release_worker; });
   if (data_fd >= 0) assert(fcntl(data_fd, F_GETFD) >= 0);
   if (fail) return {};
-  return std::unique_ptr<NativeSession>(new NativeSession(std::make_unique<Impl>()));
+  auto impl = std::make_unique<Impl>();
+  impl->games_ready = games_ready;
+  return std::unique_ptr<NativeSession>(new NativeSession(std::move(impl)));
 }
 ww::SteamUi& NativeSession::ui() { return fake_ui; }
 bool NativeSession::AttachReadyLaunch(ReadyLaunch*) { return false; }
@@ -134,5 +140,17 @@ int main() {
   }
   assert((teardown == std::vector<int>{1, 2, 3}));
   host_enabled = false;
+  {
+    ww::Shell portable_shell;
+    NativeBridge portable(portable_shell);
+    int state_fd = open("/tmp", O_RDONLY | O_DIRECTORY); assert(state_fd >= 0);
+    assert(portable.Start("/tmp", state_fd, "/verified-ca", kPortableStorage, state_fd));
+    close(state_fd);
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (portable.Tick() == NativeStartupState::starting && std::chrono::steady_clock::now() < until)
+      std::this_thread::yield();
+    assert(portable.Tick() == NativeStartupState::account_only);
+    assert(portable_shell.steam == &fake_ui && portable_shell.steam_storage_unavailable);
+  }
   std::puts("PASS: startup is asynchronous, retains its anchor and exposes UI only after success");
 }

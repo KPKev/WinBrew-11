@@ -5,6 +5,7 @@
 #include "runtime.hpp"
 #include "native_game_runtime.hpp"
 #include "native_kit_admission.hpp"
+#include "runtime/kit_trust.h"
 #include "cloud_location.hpp"
 #include "controller_layouts.hpp"
 #if defined(WINE11_EXPERIMENT_UNINSTALL)
@@ -22,11 +23,14 @@
 namespace ww::steam_integration {
 class NativeSession::Impl {
  public:
-  Impl(NativePaths&& directories, const char* ca, bool persist)
-      : paths(std::move(directories)), ca_bundle(ca), runtime(paths.state.path().string(), ca, persist) {}
+  Impl(NativeAccountPaths&& directories, const char* ca, bool persist, bool portable)
+      : paths(std::move(directories)), ca_bundle(ca), portable_storage(portable),
+        runtime(paths.state.path().string(), ca, persist) {}
   // Reverse destruction stops runtime workers before releasing the state lease.
-  NativePaths paths;
+  NativeAccountPaths paths;
   std::string ca_bundle;
+  const bool portable_storage;
+  bool games_ready = false;
   // Per-game controller layouts (Playden game settings). Declared before the
   // runtime so it outlives the UI adapter that refers to it.
   std::unique_ptr<ControllerLayoutStore> controls;
@@ -35,7 +39,7 @@ class NativeSession::Impl {
 };
 NativeSession::NativeSession(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 NativeSession::~NativeSession() = default;
-std::unique_ptr<NativeSession> NativeSession::Create(const char* root, int anchor, const char* ca, int game_data_anchor) {
+std::unique_ptr<NativeSession> NativeSession::Create(const char* root, int anchor, const char* ca, int game_data_anchor, bool games_ready) {
   if (!ca || !*ca) return {};
   const auto trace = [path = std::string(root ? root : "") + "/vapor-startup.log"](const std::string& stage) {
     if (auto* file = std::fopen(path.c_str(), "a")) {
@@ -44,36 +48,65 @@ std::unique_ptr<NativeSession> NativeSession::Create(const char* root, int ancho
     }
   };
   trace("session paths entering");
-  bool downloads_ready = game_data_anchor != -2;
-  auto paths = game_data_anchor == -2 ? std::optional<NativePaths>{} : PrepareNativePaths(root, anchor, game_data_anchor);
-  if (!paths && game_data_anchor != -1) {
-    // Keep account/library access if the main-drive anchor is unavailable,
-    // but never silently send game downloads back to the tiny app partition.
-    paths = PrepareNativePaths(root, anchor);
-    downloads_ready = false;
+  const bool portable = game_data_anchor == kPortableStorage;
+  bool downloads_ready = games_ready && game_data_anchor != -2;
+  std::optional<NativeAccountPaths> account;
+  std::optional<playden::platform::ManagedDirectory> games;
+  if (downloads_ready) {
+    auto paths = PrepareNativePaths(root, anchor, game_data_anchor);
+    if (paths) {
+      games.emplace(std::move(paths->games));
+      account.emplace(std::move(*paths));
+    } else downloads_ready = false;
   }
-  if (!paths) return {};
-  const auto persist = HasSavedSteamSession(*paths);
+  if (!account) account = PrepareNativeAccountPaths(root, anchor);
+  if (!account) return {};
+  const auto persist = HasSavedSteamSession(*account);
   if (!persist) return {};
 #if defined(WINE11_DEDICATED_HOST)
   trace("updater startup entering before account/download workers");
-  auto updates = CreateNativeBackendUpdates(ca, trace);
+  // The existing pair updater stages its kit at the legacy global location.
+  // A package containing its kit instead replaces the app and kit together.
+  std::shared_ptr<BackendUpdates> updates;
+  if (portable) {
+    updates = CreatePortableBackendUpdates(ca, root);
+  } else {
+    const auto runtime_dir = std::filesystem::path(ca).parent_path().parent_path().parent_path() / "runtime";
+    const auto kit_root = ResolveInstalledKitRoot(runtime_dir);
+    if (kit_root && *kit_root == playden::runtime::kDevelopmentKitRoot)
+      updates = CreateNativeBackendUpdates(ca, trace);
+  }
   trace("updater startup returned");
 #endif
   trace("account services entering");
-  auto impl = std::make_unique<Impl>(std::move(*paths), ca, *persist);
+  auto impl = std::make_unique<Impl>(std::move(*account), ca, *persist, portable);
   trace("download services entering");
-  if (downloads_ready && !impl->runtime.EnableDownloads(std::move(impl->paths.games)
+  if (downloads_ready && !impl->runtime.EnableDownloads(std::move(*games)
 #if defined(WINE11_CANCEL_CLEANUP_OVERLAY) || defined(WINE11_EXPERIMENT_UNINSTALL)
       , impl->paths.state, impl->paths.state_lease
 #endif
-  )) return {};
+#if defined(WINE11_EXPERIMENT_UNINSTALL)
+      , portable
+#endif
+  )) {
+    // Stop any partially initialized transfer workers before reopening only
+    // the private account store. Keep the original updater instance.
+    impl.reset();
+    auto private_account = PrepareNativeAccountPaths(root, anchor);
+    if (!private_account) return {};
+    auto saved = HasSavedSteamSession(*private_account);
+    if (!saved) return {};
+    impl = std::make_unique<Impl>(std::move(*private_account), ca, *saved, portable);
+    downloads_ready = false;
+  }
 #if defined(WINE11_DEDICATED_HOST)
   impl->runtime.AttachBackendUpdates(std::move(updates));
 #endif
-  trace("session ready");
+  impl->games_ready = downloads_ready;
+  trace(downloads_ready ? "session ready" : "account and library ready; game storage unavailable");
   return std::unique_ptr<NativeSession>(new NativeSession(std::move(impl)));
 }
+bool NativeSession::HasGameStorage() const { return impl_->games_ready; }
 ww::SteamUi& NativeSession::ui() { return impl_->runtime.ui(); }
 bool NativeSession::AttachReadyLaunch(ReadyLaunch* launch) { return impl_->runtime.AttachReadyLaunch(launch); }
 bool NativeSession::AttachPreparation(Preparation* preparation) { return impl_->runtime.AttachPreparation(preparation); }
@@ -96,10 +129,25 @@ CloudLocationResolver NativeSession::CloudLocations(playden::homebrew::RuntimeHo
 std::optional<playden::homebrew::RuntimeHostConfig> NativeSession::GameHostConfig(
     std::string dir, CoordinatedTitleList& titles, playden::ps5::TitleRegistry::Transport registry,
     NativeTitleLauncher launcher) {
+  if (!impl_->games_ready) return {};
+  auto admit_kit = InstalledKitAdmission(dir, impl_->portable_storage);
   NativeHostInputs inputs{impl_->paths.state, impl_->paths.state_lease, std::move(dir), titles,
-                          std::move(registry), InstalledKitAdmission(), std::move(launcher)};
+                          std::move(registry), std::move(admit_kit), std::move(launcher)};
+  inputs.portable_storage = impl_->portable_storage;
 #if defined(WINE11_EXPERIMENT_UNINSTALL)
-  inputs.unregister_title = MakeVaporTitleRemover(kVaporTitleRemoverPath);
+  if (!inputs.portable_storage) {
+    inputs.unregister_title = MakeVaporTitleRemover(kVaporTitleRemoverPath);
+  }
+#if defined(PLAYDEN_RUNTIME_PORTABLE_NAMESPACE)
+  else {
+    const auto source = (impl_->paths.state.path() / "data/homebrew").string();
+    inputs.unregister_title = [source, transport = inputs.registry](const std::string& title, const std::string&) {
+      playden::ps5::TitleRegistry registry(transport, source);
+      const auto result = registry.Unregister(title);
+      return playden::homebrew::TitleRemoverResult{true, static_cast<int>(result.code), result.stage};
+    };
+  }
+#endif
 #endif
 #ifdef WINE11_DEDICATED_HOST
   // This build uses a private Wine 11 cache and the already verified CA.

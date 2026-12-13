@@ -159,6 +159,7 @@ bool Shell::prepare_recycle_bin() {
   if(!desktop[0] || store.empty() || !fileops::ensure_folder(desktop) || !fileops::ensure_folder(store.c_str()))return false;
   size_t moved=0;
   if(!fileops::consolidate_recovery_stores(file_user_root().c_str(),store.c_str(),moved))return false;
+  if (portable_storage) return true;
   // Profile setup copied the old personal folders and deliberately retained
   // their originals. Their recovery stores can therefore still contain items.
   // Scan only those six known folders, never the rest of the private app data.
@@ -190,7 +191,7 @@ bool Shell::begin_recycle_collection(int resume_action) {
   std::vector<std::string> roots{profile};
   std::string legacy=preferences;std::replace(legacy.begin(),legacy.end(),'\\','/');
   const auto slash=legacy.find_last_of('/');legacy=slash==std::string::npos?".":slash==0?"/":legacy.substr(0,slash);
-  if(legacy!="." && legacy!="/" && legacy!=profile && (!console_storage_root[0] || legacy!=file_c_root()))for(const char *name:{"Desktop","Downloads","Documents","Pictures","Music","Videos"}){
+  if(!portable_storage && legacy!="." && legacy!="/" && legacy!=profile && (!console_storage_root[0] || legacy!=file_c_root()))for(const char *name:{"Desktop","Downloads","Documents","Pictures","Music","Videos"}){
     const auto folder=legacy+"/"+name;fileops::Info info{};const int result=fileops::inspect(folder.c_str(),info);
     if(result==-ENOENT)continue;if(result<0 || !info.directory)return false;roots.push_back(folder);
   }

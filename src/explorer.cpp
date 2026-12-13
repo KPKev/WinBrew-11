@@ -168,7 +168,7 @@ void Shell::file_refresh() {
 #elif defined(__PROSPERO__) || defined(WINE11_NATIVE_EXPLORER_TEST)
   // Explicit platform imports avoid libc directory-state/errno assumptions.
   // Enumeration is read-only and remains subject to the title's permissions.
-  const int fd = ww::privilege::run(
+  const int fd = ww::privilege::run_path(file_path,
       [&] { return sceKernelOpen(file_path, O_RDONLY | O_DIRECTORY, 0); });
   if (fd < 0) {
     file_failure(*this, directory::native_error(fd), "Open folder");
@@ -206,7 +206,7 @@ void Shell::file_refresh() {
       if (item.type == DT_UNKNOWN || item.type == DT_LNK) {
         char path[1300];
         std::snprintf(path, sizeof(path), "%s/%s", file_path, item.name);
-        const int child = ww::privilege::run(
+        const int child = ww::privilege::run_path(path,
             [&] { return sceKernelOpen(path, O_RDONLY | O_DIRECTORY, 0); });
         if (child >= 0) {
           folder = true;
@@ -225,7 +225,7 @@ void Shell::file_refresh() {
 #else
   errno = 0;
   DIR *dir = nullptr;
-  ww::privilege::run([&] { dir = opendir(file_path); return dir ? 0 : -1; });
+  ww::privilege::run_path(file_path, [&] { dir = opendir(file_path); return dir ? 0 : -1; });
   if (!dir) {
     file_failure(*this, errno, "Open folder");
     return;
@@ -244,7 +244,7 @@ void Shell::file_refresh() {
       char path[1300];
       std::snprintf(path, sizeof(path), "%s/%s", file_path, name);
       struct stat st{};
-      folder = ww::privilege::run([&] { return stat(path, &st); }) == 0 && S_ISDIR(st.st_mode);
+      folder = ww::privilege::run_path(path, [&] { return stat(path, &st); }) == 0 && S_ISDIR(st.st_mode);
     }
     if (!append_file(*this, name, folder))
       break;
@@ -313,12 +313,17 @@ void Shell::update_steam_art(std::uint32_t app) {
   if (steam_art_app != app) {
     steam_art_app = app; steam_art_width = steam_art_height = 0; steam_art_fallback = false;
     steam_logo_width = steam_logo_height = 0;
-    steam_description.clear(); steam_genres.clear();
+    steam_description.clear(); steam_genres.clear(); steam_store_notes.clear();
+    steam_show_store_notes = false; steam_details_complete = false;
     steam_news_state = SteamNewsState::pending; steam_news_title.clear(); steam_news_feed.clear(); steam_news_description.clear(); steam_news_published = 0;
     steam->request_artwork(app);
   }
   SteamArtwork artwork;
   (void)steam->take_artwork(app, artwork);
+  if (artwork.details_complete) {
+    steam_details_complete = true;
+    steam_store_notes = std::move(artwork.store_notes);
+  }
   if (!artwork.description.empty()) steam_description = std::move(artwork.description);
   if (!artwork.genres.empty()) steam_genres = std::move(artwork.genres);
   if (artwork.news_state != SteamNewsState::pending) {
@@ -328,6 +333,7 @@ void Shell::update_steam_art(std::uint32_t app) {
     steam_news_description = std::move(artwork.news_description);
     steam_news_published = artwork.news_published;
   }
+  if (artwork.hero_unavailable && !steam_art_width) steam_art_fallback = true;
   if (!artwork.hero.empty()) {
     if (steam_art_pixels.empty()) steam_art_pixels.resize(image::MaxPixels);
     if (!image::read_memory(artwork.hero.data(), artwork.hero.size(), steam_art_pixels.data(), steam_art_width, steam_art_height)) {
@@ -414,25 +420,34 @@ void Shell::explorer_ui(Rect wr) {
         rect({downloads.x + 20, downloads.y + 30, int((downloads.w - 30) * (double(amount) / double(footer_job.total))), 3}, 0xfff4a42e);
       }
     } else center(downloads.x, downloads.y + 10, downloads.w, "Manage Downloads", 0, library_downloads ? white : dim);
-    if (steam) {
-      const auto state = steam->status();
-      add({x + wr.w - 350, y + 49, 155, 45}, 970);
-      const char *account = state.account_name[0] ? state.account_name : "Steam account";
-      text_fit(x + wr.w - 346, y + 62, 145, account, 0, white);
-    }
+    const auto account_state = steam ? steam->status() : SteamStatus{};
+    const Rect account_button{x + wr.w - 350, y + 49, 155, 45};
+    round(account_button, 5, focus == 970 || hover == 970 ? 0xff604c34 : 0xff493b2b);
+    add(account_button, 970);
+    text_fit(account_button.x + 9, y + 62, account_button.w - 18,
+             account_state.account_name[0] ? account_state.account_name : "Steam account", 0, white);
     add({x + wr.w - 180, y + 49, 160, 45}, 400);
     text(x + wr.w - 160, y + 62, "Desktop files", 0, dim);
-    if (steam_panel && steam) {
-      auto state = steam->status();
+    if (steam_panel) {
+      const auto& state = account_state;
       add({x + wr.w - 100, y + 120, 70, 45}, 974);
       text(x + wr.w - 95, y + 130, "Close", 0, white);
       text(x + 45, y + 145, "Steam account", 2, white);
+      if (!steam) {
+        text(x + 45, y + 205, steam_startup_failed ? "Vapor could not open its Steam services."
+                                                   : "Waiting for Steam services to start...", 0, white);
+        return;
+      }
       if (state.account == SteamAccount::online || state.account == SteamAccount::offline) {
         text_fit(x + 45, y + 205, wr.w - 100, state.account_name, 1, white);
         text(x + 45, y + 250, state.account == SteamAccount::online ? "Signed in" : "Offline session", 0, dim);
         if (state.message[0]) text_fit(x + 45, y + 280, wr.w - 100, state.message, 0, dim);
         add({x + 40, y + 315, 160, 48}, 973); rect({x + 40, y + 315, 160, 48}, 0xff604c34);
         center(x + 40, y + 327, 160, "Sign out", 0, white);
+        Rect change{x + 220, y + 315, 230, 48};
+        rect(change, 0xff604c34); add(change, 4010);
+        center(change.x, change.y + 12, change.w, "Switch account", 0, white);
+        text(x + 45, y + 385, "Switching signs out this account and opens Steam QR sign-in.", 0, dim);
       } else if (state.account == SteamAccount::signing_in || state.account == SteamAccount::approval) {
         text(x + 45, y + 205, "Scan with the Steam mobile app to sign in.", 0, white);
         int cell = state.qr_size > 0 ? 360 / (state.qr_size + 8) : 0;
@@ -465,7 +480,9 @@ void Shell::explorer_ui(Rect wr) {
     if (library_downloads) {
       if (!steam || !steam->status().downloads_available) {
         text(x + 42, y + 145, "Downloads", 2, white);
-        text(x + 42, y + 205, "Steam downloads are not connected yet.", 0, dim);
+        text_fit(x + 42, y + 205, wr.w - 84, steam_storage_unavailable
+            ? "Game storage is unavailable. Your Steam account and library are still accessible."
+            : "Steam downloads are not connected yet.", 0, dim);
         return;
       }
       auto state = steam->status();
@@ -699,7 +716,11 @@ void Shell::explorer_ui(Rect wr) {
         center(installed_filter.x, installed_filter.y + 5, installed_filter.w, "INSTALLED", 0, white);
         if (state.library == SteamLibrary::loading) text(list.x + 20, list.y + 106, "Loading...", 0, dim);
         else if (state.message[0]) text_fit(list.x + 20, list.y + 106, 160, state.message, 0, kVaporStatusGold);
-        else { char count[60]; std::snprintf(count, sizeof(count), "%zu games", steam_rows.size()); text(list.x + 20, list.y + 106, count, 0, dim); }
+        else {
+          char count[60];
+          std::snprintf(count, sizeof(count), "%zu %s", steam_rows.size(), steam_rows.size() == 1 ? "game" : "games");
+          text(list.x + 20, list.y + 106, count, 0, dim);
+        }
         Rect search_box{list.x + 8, list.y + 130, list.w - 30, 32};
         round(search_box, 3, 0xff211c18); add(search_box, 1152);
         text_fit(search_box.x + 8, search_box.y + 6, search_box.w - 44,
@@ -909,7 +930,7 @@ void Shell::explorer_ui(Rect wr) {
             Rect remove{dx + dw - 335, y + 414, 135, 30}, reinstall{dx + dw - 190, y + 414, 150, 30};
             add(remove, 1170); if (selected.can_reinstall) add(reinstall, 1171);
             round(remove, 4, 0xff594534); if (selected.can_reinstall) round(reinstall, 4, 0xff74521d);
-            center(remove.x, remove.y + 5, remove.w, "REMOVE", 0, white);
+            center(remove.x, remove.y + 5, remove.w, "UNINSTALL", 0, white);
             if (selected.can_reinstall) center(reinstall.x, reinstall.y + 5, reinstall.w, "REINSTALL", 0, white);
           } else if (selected.management_reason[0]) {
             text_fit(dx + dw - 335, y + 420, 300, selected.management_reason, 0, dim);
@@ -938,7 +959,8 @@ void Shell::explorer_ui(Rect wr) {
           }
         } else {
           steam_art_app = 0; steam_art_width = steam_art_height = 0; steam_art_fallback = false; steam_logo_width = steam_logo_height = 0;
-          steam_description.clear(); steam_genres.clear();
+          steam_description.clear(); steam_genres.clear(); steam_store_notes.clear();
+          steam_show_store_notes = false; steam_details_complete = false;
           steam_news_state = SteamNewsState::pending; steam_news_title.clear(); steam_news_feed.clear(); steam_news_description.clear(); steam_news_published = 0;
           const auto& recent = steam_recent_games;
           steam_recent_count = int(recent.size());
@@ -1024,14 +1046,26 @@ void Shell::explorer_ui(Rect wr) {
         }
         if (selected.app_id && !state.cloud_choice_app && !state.cloud_skip_app) {
           const bool has_news = steam_news_state == SteamNewsState::available && !steam_news_title.empty();
-          const bool has_about = !steam_description.empty() || !steam_genres.empty();
+          const bool has_about = !steam_description.empty() || !steam_genres.empty() || !steam_store_notes.empty();
           const int content_w = dw - 64;
+          if (!has_about && !has_news) {
+            text_fit(dx + 32, y + 495, content_w,
+                     steam_details_complete ? "Steam store details unavailable. Select Refresh game cache to retry."
+                                            : "Loading game details from Steam...", 0, dim);
+          }
           const int about_w = has_news && has_about ? (content_w - 24) / 2 : content_w;
           if (has_about && about_w > 0) {
             const int about_x = dx + 32, inner_x = about_x + 14, inner_w = about_w - 28;
             round({about_x, y + 479, about_w, 146}, 4, 0xff493b2b);
-            text_fit(inner_x, y + 493, inner_w, "ABOUT THIS GAME", 0, dim);
-            std::string remaining = steam_description;
+            const bool notes = steam_show_store_notes && !steam_store_notes.empty();
+            const int toggle_w = steam_store_notes.empty() ? 0 : std::min(148, inner_w / 2);
+            text_fit(inner_x, y + 493, inner_w - toggle_w, notes ? "STORE DETAILS" : "ABOUT THIS GAME", 0, dim);
+            if (toggle_w > 0) {
+              Rect toggle{inner_x + inner_w - toggle_w, y + 483, toggle_w, 32};
+              add(toggle, 4011); round(toggle, 4, 0xff604c34);
+              center(toggle.x, toggle.y + 7, toggle.w, notes ? "About" : "Store details", 0, white);
+            }
+            std::string remaining = notes ? steam_store_notes : steam_description;
             for (int row = 0; row < 3 && !remaining.empty(); ++row) {
               std::size_t end = remaining.size();
               while (end && width(remaining.substr(0, end).c_str(), 0) > inner_w)
@@ -1160,9 +1194,11 @@ void Shell::explorer_ui(Rect wr) {
     int dx = x + 293, dw = wr.w - 294;
     rect({dx, y + 106, dw, 230}, 0xff604c34);
     if (library_selection < 0 || library_selection >= game_inventory.count) {
-      text(dx + 32, y + 172, "Select a game", 2, white);
+      text(dx + 32, y + 172, "Local games", 2, white);
       rect({dx, y + 336, dw, 84}, 0xff4b3b26);
-      text(dx + 32, y + 365, "Choose a game from the list.", 0, dim);
+      text_fit(dx + 32, y + 365, dw - 64, steam_startup_failed
+          ? "Steam services could not start. Local games are shown here."
+          : "Open Steam account to connect your Steam library.", 0, dim);
     } else {
       const auto &game = game_inventory.entries[library_selection];
       char title[80];
@@ -1223,12 +1259,42 @@ void explorer_metadata(Shell&s,FileEntry&e){if(e.metadata)return;char path[1300]
 void explorer_report(Shell&s,const char*message){s.dialog=true;s.focus=60;std::snprintf(s.message,sizeof(s.message),"%s",message);}
 }
 std::string Shell::file_c_root() const {return console_storage_root[0]?console_storage_root:file_user_root();}
-bool Shell::configure_console_storage(const char*console,const char*profile){
- const auto legacy=file_user_root();std::string error;
- if(!console||!profile||std::strlen(console)>=sizeof(console_storage_root)||std::strlen(profile)>=sizeof(user_files_root)||!fileops::prepare_user_profile(legacy.c_str(),console,profile,error)){
-  dialog=true;focus=60;std::snprintf(message,sizeof(message),"Personal storage setup could not finish: %s. Your original files are still available.",error.c_str());return false;
- }
- std::snprintf(console_storage_root,sizeof(console_storage_root),"%s",console);std::snprintf(user_files_root,sizeof(user_files_root),"%s",profile);file_drive_next_scan=0;desktop_files_next_scan=0;file_known_folders_ready=false;file_branches.clear();return true;
+bool Shell::configure_console_storage(const char* console, const char* profile, fileops::ProfileLayout layout) {
+  const auto legacy = file_user_root();
+  std::string error = "Invalid profile path";
+  const bool ready = console && profile && std::strlen(console) < sizeof(console_storage_root) &&
+      std::strlen(profile) < sizeof(user_files_root) &&
+      fileops::prepare_user_profile(legacy.c_str(), console, profile, error, layout);
+  if (!finish_storage_setup(console, profile, ready, error)) return false;
+  portable_storage = layout == fileops::ProfileLayout::portable;
+  return true;
+}
+
+bool Shell::configure_portable_storage(const char* install_root, const char* legacy_fixed) {
+  const auto legacy = file_user_root();
+  const auto profile = std::string(install_root ? install_root : "") + "/" + fileops::kPortableProfilePath;
+  std::string error = "Invalid portable profile path";
+  const bool ready = install_root && std::strlen(install_root) < sizeof(console_storage_root) &&
+      profile.size() < sizeof(user_files_root) &&
+      fileops::prepare_portable_user_profile(legacy.c_str(), legacy_fixed, install_root, error);
+  if (!finish_storage_setup(install_root, profile.c_str(), ready, error)) return false;
+  portable_storage = true;
+  return true;
+}
+
+bool Shell::finish_storage_setup(const char* console, const char* profile, bool ready, const std::string& error) {
+  if (!ready) {
+    dialog = true;
+    focus = 60;
+    std::snprintf(message, sizeof(message), "Personal storage setup could not finish: %s. Your original files are still available.", error.c_str());
+    return false;
+  }
+  std::snprintf(console_storage_root, sizeof(console_storage_root), "%s", console);
+  std::snprintf(user_files_root, sizeof(user_files_root), "%s", profile);
+  file_drive_next_scan = desktop_files_next_scan = 0;
+  file_known_folders_ready = false;
+  file_branches.clear();
+  return true;
 }
 std::string Shell::file_user_root() const {
  if(user_files_root[0])return user_files_root;

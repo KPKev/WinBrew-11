@@ -17,5 +17,17 @@ from pathlib import Path
 s=importlib.util.spec_from_file_location('compat','runtime-patches/blender/launcher/winbrew_blender_startup.py');c=importlib.util.module_from_spec(s);s.loader.exec_module(c)
 with tempfile.TemporaryDirectory() as t:
  root=Path(t);docs=root/'Documents';docs.mkdir();c.ROOTS=((str(docs),str(docs)),);p=docs/'scene.blend';p.write_bytes(b'BLENDER-safe-content');moved=Path(c.recycle(c.capture(str(p))));subprocess.run([sys.argv[1],str(moved.parent),str(p),str(root)],check=True);assert p.read_bytes()==b'BLENDER-safe-content'
+with tempfile.TemporaryDirectory() as t:
+ root=Path(t);install=root/'PPSA77382';profile=install/'userdata/app-state/Users/Default'
+ docs=profile/'Documents';docs.mkdir(parents=True);desktop=profile/'Desktop';desktop.mkdir()
+ (profile/'.winbrew-profile-v2').write_text('WINBREW_USER_PROFILE_V2\nuserdata/app-state/Users/Default\n')
+ c.ROOTS=((str(docs),'Documents'),(str(desktop),'Desktop'))
+ p=docs/'scene.blend';p.write_bytes(b'BLENDER-portable-scene')
+ retired=Path(c.recycle(c.capture(str(p))))
+ destination=root/'moved';install.rename(destination)
+ folder=destination/retired.parent.relative_to(install)
+ original=destination/p.relative_to(install)
+ subprocess.run([sys.argv[1],str(folder),str(original),str(destination/'userdata/app-state/Users/Default')],check=True)
+ assert original.read_bytes()==b'BLENDER-portable-scene'
 print('PASS: Blender recycle format restored by actual WinBrew code')
 PY

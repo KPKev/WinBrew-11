@@ -10,7 +10,8 @@ class NativeBridge {
   ~NativeBridge();
   NativeBridge(const NativeBridge&) = delete;
   NativeBridge& operator=(const NativeBridge&) = delete;
-  bool Start(const char* rebound_root, int anchor, const char* immutable_ca_bundle, int game_data_anchor = -1);
+  bool Start(const char* rebound_root, int anchor, const char* immutable_ca_bundle, int game_data_anchor = -1,
+             int portable_legacy_anchor = -1);
   NativeStartupState Tick();  // application thread, before Shell::tick()
   bool AttachGameRuntime(playden::homebrew::RuntimeHost& host, CloudGate cloud);
   CloudPreflight* EnableCloud();

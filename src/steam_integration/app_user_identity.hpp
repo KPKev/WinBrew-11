@@ -30,6 +30,7 @@ const char *AppUserStageName(AppUserStage stage);
 struct AppUserPaths {
   const char *private_root;  // the app's private directory (Vapor state, settings, log)
   const char *data_root = "/data";
+  bool portable_state_only = false;
 };
 
 // original_euid: geteuid() recorded before the grant was requested.

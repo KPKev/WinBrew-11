@@ -11,9 +11,9 @@ NativeGameStartup::~NativeGameStartup() {
 }
 bool NativeGameStartup::Start(const char* root, int anchor, const char* ca, std::string runtime,
                               Provision provision, playden::ps5::TitleRegistry::Transport registry,
-                              NativeTitleLauncher launcher, int game_data_anchor) {
+                              NativeTitleLauncher launcher, int game_data_anchor, int portable_legacy_anchor) {
   if (state_ != GameStartupState::idle || runtime.empty() || runtime.front() != '/' ||
-      !registry || !launcher || !bridge_->Start(root, anchor, ca, game_data_anchor)) return false;
+      !registry || !launcher || !bridge_->Start(root, anchor, ca, game_data_anchor, portable_legacy_anchor)) return false;
   // Account and library remain available if the game-host prerequisites are
   // missing. Tick still attaches the independently started account UI.
   if (!provision) { state_ = GameStartupState::failed; return true; }
@@ -25,7 +25,8 @@ bool NativeGameStartup::Start(const char* root, int anchor, const char* ca, std:
 GameStartupState NativeGameStartup::Tick() {
   const auto startup = bridge_->Tick();
   if (state_ != GameStartupState::preparing) return state_;
-  if (startup == NativeStartupState::failed) return state_ = GameStartupState::failed;
+  if (startup == NativeStartupState::failed || startup == NativeStartupState::account_only)
+    return state_ = GameStartupState::failed;
   if (startup != NativeStartupState::ready) return state_;
   if (!worker_started_) {
     // Do not elevate on the title worker until private account storage has

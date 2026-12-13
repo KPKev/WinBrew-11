@@ -1,4 +1,5 @@
 #include "../src/steam_integration/artwork.hpp"
+#include "../src/steam_integration/store_details_013.hpp"
 #include "steam/backend/http_client.h"
 #include <atomic>
 #include <cassert>
@@ -25,6 +26,17 @@ class HttpClient::Impl {};
 HttpClient::HttpClient(std::string) : impl_(std::make_unique<Impl>()) {}
 HttpClient::~HttpClient() = default;
 HttpResponse HttpClient::Perform(const HttpRequest& request, const std::atomic<bool>& cancel) {
+  const std::string store_header = "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/777/0123456789abcdef0123456789abcdef01234567/header.jpg?t=123";
+  if (request.url == store_header) {
+    HttpResponse response; response.status_code = 200; response.body = {0xff, 0xd8, 0xff, 77}; return response;
+  }
+  if (request.url.find("appids=777&") != std::string::npos) {
+    const auto json = R"({"777":{"success":true,"data":{"steam_appid":777,"header_image":")" + store_header + R"("}}})";
+    HttpResponse response; response.status_code = 200; response.body.assign(json.begin(), json.end()); return response;
+  }
+  if (request.url.find("/steam/apps/777/") != std::string::npos) {
+    HttpResponse response; response.status_code = 404; return response;
+  }
   if (cache_test_mode) {
     ++cache_network_calls;
     if (cache_block_icon && request.url.find("/222/header.jpg") != std::string::npos) {
@@ -79,7 +91,7 @@ HttpResponse HttpClient::Perform(const HttpRequest& request, const std::atomic<b
     }
     const auto id = request.url.find("appids=333") != std::string::npos ? "333" :
         request.url.find("appids=222") != std::string::npos ? "222" : "111";
-    const std::string body = std::string("{\"") + id + "\":{\"success\":true,\"data\":{\"steam_appid\":" + id + ",\"short_description\":\"A &amp; B\",\"genres\":[{\"description\":\"Action\"}]}}}";
+    const std::string body = std::string("{\"") + id + "\":{\"success\":true,\"data\":{\"steam_appid\":" + id + ",\"short_description\":\"A &amp; B\",\"controller_support\":\"full\",\"ext_user_account_notice\":\"<b>Publisher</b> account\",\"genres\":[{\"description\":\"Action\"}]}}}";
     HttpResponse response; response.status_code = 200; response.body.assign(body.begin(), body.end()); return response;
   }
   assert(request.url.find("https://cdn.cloudflare.steamstatic.com/steam/apps/") == 0);
@@ -233,6 +245,24 @@ static void persistent_cache_test() {
   fs::remove_all(root);
 }
 int main() {
+  using ww::steam_integration::store_details::IsStoreHeader;
+  assert(!IsStoreHeader(777, "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/778/header.jpg"));
+  assert(!IsStoreHeader(777, "https://example.com/store_item_assets/steam/apps/777/header.jpg"));
+  assert(!IsStoreHeader(777, "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/777/../header.jpg"));
+  {
+    ww::steam_integration::ArtworkService assets("synthetic-ca");
+    assets.Request(777); assets.RequestCover(777); assets.RequestPortrait(777);
+    std::vector<std::uint8_t> hero, cover, portrait;
+    const std::vector<std::uint8_t> expected{0xff, 0xd8, 0xff, 77};
+    for (int i = 0; i < 3000 && (hero.empty() || cover.empty() || portrait.empty()); ++i) {
+      ww::SteamArtwork part;
+      if (assets.Take(777, part) && !part.hero.empty()) hero = std::move(part.hero);
+      if (cover.empty()) assets.TakeCover(777, cover);
+      if (portrait.empty()) assets.TakePortrait(777, portrait);
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    assert(hero == expected && cover == expected && portrait == expected);
+  }
   persistent_cache_test();
   std::atomic<int> fake_seconds{0};
   ww::steam_integration::ArtworkService service("synthetic-ca", [&] {
@@ -275,11 +305,13 @@ int main() {
       if (!part.logo.empty()) artwork.logo = std::move(part.logo);
       if (!part.description.empty()) artwork.description = std::move(part.description);
       if (!part.genres.empty()) artwork.genres = std::move(part.genres);
+      if (part.details_complete) artwork.store_notes = std::move(part.store_notes);
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
   assert(artwork.hero == std::vector<std::uint8_t>({0xff, 0xd8, 0xff, 2}) && artwork.logo == std::vector<std::uint8_t>({0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a}));
   assert(artwork.description == "A & B" && artwork.genres == "Action");
+  assert(artwork.store_notes == "Full controller support.  Publisher account");
   // Home clears the rendered copy, then reopening the same app asks again.
   // All detail channels must be fetched and delivered a second time.
   const int hero_before = reopened_hero, details_before = reopened_details, news_before = reopened_news;

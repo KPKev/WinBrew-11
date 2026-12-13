@@ -11,6 +11,10 @@
 #include <utility>
 struct FakeSteam final : ww::SteamUi {
   ww::BackendUpdateStatus backend{}; int checks = 0, installs = 0, restarts = 0;
+  ww::WinBrewRemovalStatus winbrew_removal{};
+  int winbrew_removals = 0;
+  ww::WinBrewRemovalStatus winbrew_removal_status() const override { return winbrew_removal; }
+  bool prepare_winbrew_removal() override { ++winbrew_removals; winbrew_removal.pending = true; return true; }
   ww::BackendUpdateStatus backend_update_status() const override { return backend; }
   bool check_backend_updates() override { ++checks; return true; }
   bool install_backend_update() override { ++installs; return true; }
@@ -149,7 +153,26 @@ int main(int argc, char**) {
   const auto settings_path = (shortcut_dir / "settings.txt").string();
   assert(shell.vapor_shortcuts.load(settings_path.c_str()));
   FakeSteam steam;
-  shell.steam = &steam; shell.activate(35);
+  shell.steam = &steam;
+  shell.activate(104);
+  shell.activate(4740);
+  shell.activate(4741);
+  assert(steam.winbrew_removals == 0);
+  steam.winbrew_removal.available = true;
+  click(shell, 4740);
+  click(shell, 4742);
+  shell.activate(4741);
+  assert(steam.winbrew_removals == 0);
+  click(shell, 4740);
+  click(shell, 4741);
+  shell.activate(4741);
+  assert(steam.winbrew_removals == 1 && steam.winbrew_removal.pending);
+  steam.winbrew_removal.pending = false;
+  steam.winbrew_removal.ready = true;
+  shell.draw();
+  for (int i = 0; i < shell.count; ++i) assert(shell.hits[i].id != 4740);
+  steam.winbrew_removal = {};
+  shell.activate(35);
   const auto downloads_button = find(shell, 966);
   assert(downloads_button.y >= shell.file_window_bounds.y + shell.file_window_bounds.h - 48);
   click(shell, 970); assert(shell.steam_panel);
@@ -365,6 +388,11 @@ int main(int argc, char**) {
   // A hero that passes a network signature check can still fail to decode.
   // Recover using the independently requested, actual Steam cover.
   const auto intact_art = steam.artwork_bytes;
+  steam.news_ready = true; steam.news_update = {};
+  steam.news_update.hero_unavailable = true;
+  steam.cover_bytes = intact_art; shell.steam_art_app = 0; shell.update_steam_art(2);
+  assert(shell.steam_art_width > 0 && !shell.steam_art_fallback);
+  steam.news_update = {};
   steam.artwork_bytes = {0xff, 0xd8, 0xff, 1}; steam.cover_bytes = {0xff, 0xd8, 0xff, 1};
   shell.steam_art_app = 0; shell.update_steam_art(2);
   assert(shell.steam_art_width == 0 && shell.steam_art_fallback && steam.rejected_covers == 1);
@@ -410,9 +438,13 @@ int main(int argc, char**) {
   steam.news_update.news_state = ww::SteamNewsState::available;
   steam.news_update.news_title = "A real game update"; steam.news_update.news_feed = "Official";
   steam.news_update.news_published = 1700000000; steam.news_ready = true;
+  steam.news_update.details_complete = true;
+  steam.news_update.store_notes = "Full controller support.";
   shell.draw();
   assert(shell.steam_news_state == ww::SteamNewsState::available && shell.steam_news_title == "A real game update");
   assert(shell.steam_description == "Test game description" && shell.steam_news_feed == "Official");
+  click(shell, 4011); assert(shell.steam_show_store_notes);
+  click(shell, 4011); assert(!shell.steam_show_store_notes);
   const int news_x = shell.file_window_bounds.x + 293 + 32 + ((shell.file_window_bounds.w - 294 - 64 - 24) / 2) + 24;
   const int news_y = shell.file_window_bounds.y + 479;  // 25px lower: CONTROLS row under the facts
   assert(shell.pixels[(news_y + 10) * ww::W + news_x + 10] == 0xff493b2bu);
@@ -815,6 +847,15 @@ int main(int argc, char**) {
   steam.state.download_count = 0;
   click(shell, 970); click(shell, 973);
   assert(steam.signed_out == 1 && shell.steam_selection == -1 && shell.steam_scroll == 0);
+  steam.state.account = ww::SteamAccount::online;
+  const int scans_before_switch = steam.scans;
+  click(shell, 4010);
+  steam.state.account = ww::SteamAccount::signing_out;
+  shell.tick();
+  assert(steam.scans == scans_before_switch);
+  steam.state.account = ww::SteamAccount::signed_out;
+  shell.tick(); shell.tick();
+  assert(steam.scans == scans_before_switch + 1 && steam.state.account == ww::SteamAccount::approval);
   shell.window = 0; shell.file_games = false; shell.context = false;
   shell.controller_input(true, 0x2000u, 128, 128, 128, 128, 0);
   assert(shell.context); // Circle retains desktop right-click behavior.

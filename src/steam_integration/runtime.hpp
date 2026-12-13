@@ -6,6 +6,7 @@
 #include <string>
 #if defined(WINE11_EXPERIMENT_UNINSTALL)
 #include "uninstall_journal.hpp"
+#include <optional>
 #endif
 namespace ww { class SteamUi; }
 namespace playden::platform { class ManagedDirectory; class ManagedFileLock; }
@@ -15,6 +16,8 @@ class BackendUpdates;
 // Runs startup recovery before any account, download or runtime worker exists.
 std::shared_ptr<BackendUpdates> CreateNativeBackendUpdates(const std::string& verified_ca_bundle,
     std::function<void(const std::string&)> log = {});
+std::shared_ptr<BackendUpdates> CreatePortableBackendUpdates(const std::string& verified_ca_bundle,
+    const std::string& state_root);
 class Controller;
 class ReadyLaunch;
 class Preparation;
@@ -52,6 +55,9 @@ class Runtime {
 #if defined(WINE11_CANCEL_CLEANUP_OVERLAY) || defined(WINE11_EXPERIMENT_UNINSTALL)
       , const playden::platform::ManagedDirectory&, const playden::platform::ManagedFileLock&
 #endif
+#if defined(WINE11_EXPERIMENT_UNINSTALL)
+      , bool portable_storage = false
+#endif
   );
 #if defined(WINE11_EXPERIMENT_UNINSTALL)
   bool AttachGameRemoval(playden::homebrew::RuntimeHost& host);
@@ -59,7 +65,9 @@ class Runtime {
   // exclusive install-service worker before any registry maintenance.
   bool PauseDownloadsForRemoval();
   bool CancelEmptyRemoval();
-  bool PrepareRemovedGame(std::uint32_t app, const std::string& title, bool reinstall, std::uint64_t account);
+  std::optional<HomeRemovalIdentity> ScanHomeRemoval(playden::homebrew::RuntimeHost&);
+  bool PrepareRemovedGame(std::uint32_t app, const std::string& title, bool reinstall, std::uint64_t account,
+                          const HomeRemovalIdentity* home = nullptr);
   bool RecordTitleRemoved(const TitleRemoval& removal);
   bool RetireRemovedGame();
   bool ReconcileRemovedGame();

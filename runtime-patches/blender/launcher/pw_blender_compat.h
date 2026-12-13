@@ -10,4 +10,5 @@ int pw_blender_target(uint32_t app_id, const char *executable);
 int pw_blender_default_backend(const char **argv, int argc, size_t capacity);
 /* Set temporary editors to render in the main window for this launch. */
 int pw_blender_inline_editors(const char **argv, int argc, size_t capacity);
+int pw_blender_inline_editors_expression(const char **argv, int argc, size_t capacity, const char *expression);
 #endif

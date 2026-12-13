@@ -1,0 +1,480 @@
+--- a/src/update/app_swap.cpp
++++ b/src/update/app_swap.cpp
+@@ -29,9 +29,11 @@
+   return std::find(kept.begin(), kept.end(), name) != kept.end();
+ }
+ 
++bool CopyFile(const std::string& from, const std::string& to, const LogLine& log, bool backup = false);
++
+ // Moves source's entries into target, stashing target's same-named entries in stash.
+ SwapResult Exchange(const std::string& target, const std::string& source, const std::string& stash,
+-                    const LogLine& log) {
++                    const LogLine& log, bool atomic_executable) {
+   SwapResult result;
+   std::vector<std::string> names;
+   for (const auto& name : ListFolder(source))
+@@ -72,7 +74,12 @@
+   for (const auto& name : names) {
+     steps.push_back({name});
+     if (Exists(target + "/" + name)) {
+-      if (!Move(target + "/" + name, stash + "/" + name, log)) return undo("cannot move " + name + " aside");
++      if (atomic_executable && name == "eboot.bin") {
++        if (!CopyFile(target + "/" + name, stash + "/" + name, log, true))
++          return undo("cannot preserve the current executable");
++      } else if (!Move(target + "/" + name, stash + "/" + name, log)) {
++        return undo("cannot move " + name + " aside");
++      }
+       steps.back().stashed = true;
+     }
+     if (!Move(source + "/" + name, target + "/" + name, log)) return undo("cannot move " + name + " in");
+@@ -83,11 +90,11 @@
+   return result;
+ }
+ 
+-bool CopyFile(const std::string& from, const std::string& to, const LogLine& log) {
+-  const int in = open(from.c_str(), O_RDONLY);
++bool CopyFile(const std::string& from, const std::string& to, const LogLine& log, bool backup) {
++  const int in = open(from.c_str(), O_RDONLY | O_NOFOLLOW);
+   if (in < 0) return false;
+-  const std::string temporary = to + ".playden-new";
+-  const int out = open(temporary.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0666);
++  const std::string temporary = backup ? to : to + ".playden-new";
++  const int out = open(temporary.c_str(), O_CREAT | O_WRONLY | O_NOFOLLOW | (backup ? O_EXCL : O_TRUNC), 0600);
+   if (out < 0) {
+     close(in);
+     Log(log, "refresh: cannot create " + temporary + " errno=" + std::to_string(errno));
+@@ -105,10 +112,16 @@
+     }
+   }
+   if (n < 0) ok = false;
+-  fchmod(out, 0666);
++  struct stat input{};
++  if (backup) {
++    ok = ok && fstat(in, &input) == 0 && S_ISREG(input.st_mode) &&
++         fchmod(out, input.st_mode & 0777) == 0 && fsync(out) == 0;
++  } else {
++    fchmod(out, 0666);
++  }
+   close(in);
+-  close(out);
+-  if (!ok || rename(temporary.c_str(), to.c_str()) != 0) {
++  if (close(out) != 0) ok = false;
++  if (!ok || (!backup && rename(temporary.c_str(), to.c_str()) != 0)) {
+     unlink(temporary.c_str());
+     Log(log, "refresh: cannot replace " + to);
+     return false;
+@@ -119,35 +132,42 @@
+ }  // namespace
+ 
+ const std::vector<std::string>& KeptAppEntries() {
+-  static const std::vector<std::string> kept = {"logs", "playden-data", "dev", "games", "playden-hui-comparison"};
++  static const std::vector<std::string> kept = {"userdata", "logs", "playden-data", "dev", "games", "playden-hui-comparison"};
+   return kept;
+ }
+ 
+ SwapResult SwapApp(const std::string& installed, const std::string& staged, const std::string& backup,
+-                   const LogLine& log) {
++                   const LogLine& log, bool atomic_executable) {
+   if (!IsFolder(installed) || !Exists(staged + "/eboot.bin") || !IsFolder(staged + "/sce_sys")) {
+     SwapResult result;
+     result.error = "staged app is incomplete";
+     return result;
+   }
+-  return Exchange(installed, staged, backup, log);
++  return Exchange(installed, staged, backup, log, atomic_executable);
+ }
+ 
+ SwapResult RestoreApp(const std::string& installed, const std::string& backup, const std::string& displaced,
+-                      const LogLine& log) {
++                      const LogLine& log, bool atomic_executable) {
+   if (!Exists(backup + "/eboot.bin")) {
+     SwapResult result;
+     result.error = "backup is incomplete";
+     return result;
+   }
+-  return Exchange(installed, backup, displaced, log);
++  return Exchange(installed, backup, displaced, log, atomic_executable);
+ }
+ 
+-bool UndoSwap(const std::string& installed, const std::string& source, const std::string& stash, const LogLine& log) {
++bool UndoSwap(const std::string& installed, const std::string& source, const std::string& stash, const LogLine& log, bool atomic_executable) {
+   bool ok = MakeFolders(source);  // removed after a finished swap
+   for (const auto& name : ListFolder(stash)) {
+     const std::string here = installed + "/" + name;
+     if (Exists(here)) {
++      // A portable swap copies the old boot file before atomically replacing it.
++      // If the staged boot still exists, even an incomplete backup can be discarded.
++      if (atomic_executable && name == "eboot.bin") {
++        if (Exists(source + "/" + name)) ok &= unlink((stash + "/" + name).c_str()) == 0;
++        else ok &= Move(stash + "/" + name, here, log);
++        continue;
++      }
+       if (Exists(source + "/" + name) || !Move(here, source + "/" + name, log)) {
+         ok = false;
+         continue;
+@@ -161,6 +181,7 @@
+ 
+ bool RefreshRegisteredCopies(const std::string& sce_sys, const std::string& appmeta, const std::string& app,
+                              const LogLine& log) {
++  if (appmeta.empty() && app.empty()) return true;
+   static const char* files[] = {"param.json", "icon0.png", "pic0.dds", "pic1.dds", "snd0.at9"};
+   bool ok = true;
+   for (const char* name : files) {
+--- a/src/update/app_swap.h
++++ b/src/update/app_swap.h
+@@ -25,17 +25,18 @@
+ // the renames done so far are undone.
+ // Staged must hold eboot.bin and sce_sys.
+ SwapResult SwapApp(const std::string& installed, const std::string& staged, const std::string& backup,
+-                   const LogLine& log);
++                   const LogLine& log, bool atomic_executable = false);
+ 
+ // Puts backup's entries back into installed (the installed entries of the same name move to
+ // displaced, which must not exist). Used to go back to the previous version.
+ SwapResult RestoreApp(const std::string& installed, const std::string& backup, const std::string& displaced,
+-                      const LogLine& log);
++                      const LogLine& log, bool atomic_executable = false);
+ 
+ // After an interrupted SwapApp or RestoreApp (the process died part way): puts stash's entries
+ // back into installed, moving the ones that replaced them back to source. Entries that were new in
+ // the swap stay. Returns false when a rename failed.
+-bool UndoSwap(const std::string& installed, const std::string& source, const std::string& stash, const LogLine& log);
++bool UndoSwap(const std::string& installed, const std::string& source, const std::string& stash, const LogLine& log,
++              bool atomic_executable = false);
+ 
+ // Copies the Home-screen files from a new sce_sys folder over the copies that ShadowMount Plus
+ // made at registration (/user/appmeta/<id>/ and /user/app/<id>/sce_sys/, plus /user/app/<id>/icon0.png).
+--- a/src/update/update_service.cpp
++++ b/src/update/update_service.cpp
+@@ -132,7 +132,7 @@
+ }
+ 
+ UpdateService::UpdateService(UpdateConfig config) : config_(std::move(config)), track_(config_.track), shared_(std::make_shared<Shared>()) {
+-  if (!config_.as_root) config_.as_root = [](const std::function<bool()>& work) { return work(); };
++  if (config_.bundled_app || !config_.as_root) config_.as_root = [](const std::function<bool()>& work) { return work(); };
+   if (!config_.now) config_.now = [] { return static_cast<std::int64_t>(time(nullptr)); };
+   shared_->snapshot.current = config_.current;
+ }
+@@ -200,6 +200,21 @@
+ 
+ std::string UpdateService::StatePath() const { return config_.work_root + "/state.json"; }
+ 
++// Portable journals travel with their app. Only a single child of the expected
++// private work directory may be restored, even if the journal is damaged.
++std::string UpdateService::StorePath(const std::string& path) const {
++  if (!config_.bundled_app) return path;
++  const auto prefix = config_.work_root + "/";
++  return path.compare(0, prefix.size(), prefix) == 0 ? path.substr(prefix.size()) : std::string();
++}
++
++std::string UpdateService::LoadPath(const std::string& stored, const std::string& parent) const {
++  if (!config_.bundled_app) return stored;
++  const auto prefix = parent + "/";
++  if (stored.compare(0, prefix.size(), prefix) != 0 || !SafeFolderName(stored.substr(prefix.size()))) return {};
++  return config_.work_root + "/" + stored;
++}
++
+ bool UpdateService::SaveState(const std::string& phase, const std::string& extra) {
+   const std::string text = "{\"phase\":" + Quote(phase) + extra + "}\n";
+   const bool ok = WriteFileAtomically(StatePath(), text);
+@@ -210,12 +225,27 @@
+ std::string UpdateService::StagedFields() const {
+   const auto snapshot = Snapshot();
+   return ",\"version\":" + Quote(staged_version_.ToString()) + ",\"from\":" + Quote(config_.current.ToString()) +
+-         ",\"stage\":" + Quote(staged_folder_) + ",\"kit\":" + Quote(staged_kit_) + ",\"kit_id\":" +
+-         Quote(staged_kit_id_) + ",\"notes\":" + Quote(snapshot.notes) + ",\"notes_url\":" + Quote(snapshot.notes_url) +
++         ",\"stage\":" + Quote(StorePath(staged_folder_)) + ",\"kit\":" + Quote(staged_kit_) + ",\"kit_id\":" +
++         Quote(staged_kit_id_) + (config_.bundled_app ? ",\"boot_hash\":" + Quote(staged_boot_hash_) +
++         ",\"kit_hash\":" + Quote(staged_kit_hash_) : std::string()) + ",\"notes\":" + Quote(snapshot.notes) + ",\"notes_url\":" + Quote(snapshot.notes_url) +
+          (staged_base_ ? ",\"base\":" + Quote(staged_base_->ToString()) : std::string());
+ }
+ 
+ bool UpdateService::PrepareWorkRoot() {
++  if (config_.bundled_app) {
++    struct stat st{};
++    if (mkdir(config_.work_root.c_str(), 0700) != 0 && errno != EEXIST) return false;
++    if (lstat(config_.work_root.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) ||
++        st.st_uid != geteuid() || (st.st_mode & 0777) != 0700) return false;
++    for (const char* name : {"stage", "backup", "downloads", "replaced", "separate-kits"}) {
++      if (lstat((config_.work_root + "/" + name).c_str(), &st) != 0) {
++        if (errno == ENOENT) continue;
++        return false;
++      }
++      if (!S_ISDIR(st.st_mode) || st.st_uid != geteuid()) return false;
++    }
++    return true;
++  }
+   if (IsFolder(config_.work_root) && access(config_.work_root.c_str(), W_OK) == 0) return true;
+   config_.as_root([&] { return MakeFolders(config_.work_root) && chmod(config_.work_root.c_str(), 0777) == 0; });
+   const bool ok = IsFolder(config_.work_root) && access(config_.work_root.c_str(), W_OK) == 0;
+@@ -227,6 +257,7 @@
+ // root's files): it goes as root here, at startup, before the runtime and the UI run (root is
+ // process-wide). Once, after a kit was replaced; a large kit takes a few seconds.
+ void UpdateService::RemoveReplacedKits() {
++  if (config_.bundled_app) return;
+   for (const auto& name : ListFolder(config_.kits_root)) {
+     if (name.compare(0, 10, ".replaced-") != 0) continue;
+     const std::string path = config_.kits_root + "/" + name;
+@@ -459,6 +490,7 @@
+ }
+ 
+ void UpdateService::Start() {
++  if (config_.bundled_app && !PrepareWorkRoot()) return Fail("Cannot open the private update directory.", "storage");
+   FindPrevious();
+   LoadCurrentNotes();
+   RemoveReplacedKits();
+@@ -479,6 +511,11 @@
+     return value && value->is_string() ? value->text() : std::string();
+   };
+   const std::string phase = field("phase");
++  if (config_.bundled_app && (!field("kit").empty() || !field("kit_id").empty() ||
++      !field("previous_kit").empty() || !field("next_kit").empty())) {
++    Log("invalid bundled kit journal");
++    return;
++  }
+   if (phase == "applied") {
+     ConfirmApplied(text);
+     return;
+@@ -486,13 +523,16 @@
+   if (phase == "staged") {
+     const auto version = ParseVersion(field("version"));
+     const auto base = version && version->nightly() ? ParseVersion(field("base")) : std::nullopt;
+-    const std::string stage = field("stage");
++    const auto stage = LoadPath(field("stage"), "stage");
++    if (config_.bundled_app && (!version || stage != config_.work_root + "/stage/" + version->ToString())) return;
+     const std::string kit = field("kit");
+     const bool kit_present = kit.empty() || (config_.verify_kit && config_.verify_kit(kit));
+     // A staged nightly is kept only on the Nightly track.
+     const bool on_track = version && (!version->nightly() || track_.load() == UpdateTrack::kNightly);
+     if (version && on_track && NewerThanRunning(*version, base) && !stage.empty() && Exists(stage + "/eboot.bin") && kit_present) {
+       staged_folder_ = stage;
++      staged_boot_hash_ = field("boot_hash");
++      staged_kit_hash_ = field("kit_hash");
+       staged_version_ = *version;
+       staged_base_ = base;
+       staged_kit_ = kit;
+@@ -520,14 +560,21 @@
+     return value && value->is_string() ? value->text() : std::string();
+   };
+   const auto version = ParseVersion(field("version"));
+-  const std::string backup = field("backup");
++  const bool rolled_back = field("rolled_back") == "yes";
++  const auto backup = LoadPath(field("backup"), rolled_back ? "replaced" : "backup");
++  const auto stage = LoadPath(field("stage"), rolled_back ? "backup" : "stage");
++  const bool rollback_finished = rolled_back && field("backup").empty() && field("stage").empty() &&
++      version && *version == config_.current;
++  if (config_.bundled_app && !rollback_finished && (backup.empty() || stage.empty())) return;
+   const std::string previous_kit = field("previous_kit");
+   const std::string kit_id = field("kit_id");
+-  const bool rolled_back = field("rolled_back") == "yes";
+-  if (version && *version == config_.current) {
++  const auto boot_hash = config_.bundled_app && config_.hash_file
++      ? config_.hash_file(config_.installed_root + "/eboot.bin") : std::nullopt;
++  if (version && *version == config_.current && (!config_.bundled_app ||
++      (boot_hash && *boot_hash == field("boot_hash")))) {
+     Log((rolled_back ? "going back to " : "update to ") + version->ToString() + " confirmed");
+     if (!rolled_back) {
+-      // Kept for Settings › Release notes until the next update.
++      // Kept for Settings â€º Release notes until the next update.
+       WriteFileAtomically(config_.work_root + "/release-notes.json",
+                           "{\"version\":" + Quote(version->ToString()) + ",\"notes\":" + Quote(field("notes")) +
+                               ",\"url\":" + Quote(field("notes_url")) + "}\n");
+@@ -559,10 +606,9 @@
+       config_.current.ToString());
+   // The swap was interrupted (the executable moves last, so this version still runs): put back the
+   // entries that were replaced, then the kit this version uses.
+-  const std::string stage = field("stage");
+   if (!backup.empty() && !stage.empty() && IsFolder(backup))
+     config_.as_root([&] {
+-      const bool undone = UndoSwap(config_.installed_root, stage, backup, [this](const std::string& line) { Log(line); });
++      const bool undone = UndoSwap(config_.installed_root, stage, backup, [this](const std::string& line) { Log(line); }, config_.bundled_app);
+       rmdir(backup.c_str());  // empty now, unless something could not move back
+       return undone;
+     });
+@@ -767,6 +813,8 @@
+     });
+     return;
+   }
++  if (nightly_manifest && config_.admit_manifest)
++    return Fail("A publisher manifest is required for this update.", "manifest");
+   std::optional<UpdateManifest> manifest = nightly_manifest;
+   if (!manifest) {
+     const auto* asset = release->Find(kUpdateManifestAsset);
+@@ -774,6 +822,8 @@
+     const auto manifest_text = local ? read_local(kUpdateManifestAsset)
+                                      : FetchSmall(asset->url, 256 << 10, options, "application/octet-stream", &error);
+     if (!manifest_text) return Fail("Playden could not read the update information.", error);
++    if (config_.admit_manifest && !config_.admit_manifest(*manifest_text, &error))
++      return Fail("The publisher rejected this update.", error);
+     manifest = ParseUpdateManifest(*manifest_text, &error);
+     if (!manifest) return Fail("The update information of " + release->tag + " is not valid.", error);
+   }
+@@ -786,7 +836,7 @@
+   const auto* kit = release->Find(manifest->kit.asset);
+   // A release whose kit did not change may leave the kit zip out; it is needed only when the
+   // console has no copy of that kit, and then an older release has the same zip.
+-  const bool kit_needed = ReadyKit(manifest->kit).empty();
++  const bool kit_needed = !config_.bundled_app && ReadyKit(manifest->kit).empty();
+   if (kit_needed && !kit && !nightly) {
+     if (!releases) {
+       std::string ignored;
+@@ -834,8 +884,8 @@
+     return Fail("Playden could not create its update folder.", config_.work_root);
+   const auto* app = release.Find(manifest.app_asset);
+   const auto* kit = kit_zip_ ? &*kit_zip_ : release.Find(manifest.kit.asset);
+-  std::string kit_folder = ReadyKit(manifest.kit);
+-  const bool kit_needed = kit_folder.empty();
++  std::string kit_folder = config_.bundled_app ? std::string() : ReadyKit(manifest.kit);
++  const bool kit_needed = !config_.bundled_app && kit_folder.empty();
+   // Zip, unpacked files and some room to spare.
+   if (!app || (kit_needed && !kit)) return Fail("Release " + release.tag + " is missing a download.", "asset");
+   const std::uint64_t needed = app->size * 3 + (kit_needed ? kit->size * 4 : 0);
+@@ -858,11 +908,17 @@
+     Set([](UpdateSnapshot& s) { s.phase = UpdatePhase::kAvailable; s.part.clear(); });
+     return;
+   }
++  if (config_.bundled_app) {
++    const auto hash = config_.hash_file ? config_.hash_file(staged_folder_ + "/eboot.bin") : std::nullopt;
++    if (!hash) return Fail("Could not verify the staged WinBrew executable.", "portable package");
++    staged_boot_hash_ = *hash;
++    staged_kit_hash_ = manifest.kit.manifest_sha256;
++  }
+   staged_version_ = release.version;
+   staged_base_ = release_base_;
+   // The installed kit already matches: nothing to swap for it.
+   staged_kit_ = kit_folder == config_.kits_root + "/" + manifest.kit.kit_id ? std::string() : kit_folder;
+-  staged_kit_id_ = manifest.kit.kit_id;
++  staged_kit_id_ = config_.bundled_app ? std::string() : manifest.kit.kit_id;
+   if (!SaveState("staged", StagedFields())) return Fail("Playden could not save the update state.", StatePath());
+   Log("update " + release.version.ToString() + " staged");
+   Set([&](UpdateSnapshot& s) {
+@@ -1187,6 +1243,8 @@
+     error = std::string("cannot read ") + kUpdateManifestAsset;
+   }
+   if (!manifest_text) return FailKit("Playden could not read the runtime kit information.", error);
++  if (config_.admit_manifest && !config_.admit_manifest(*manifest_text, &error))
++    return FailKit("The publisher rejected this update.", error);
+   const auto manifest = ParseUpdateManifest(*manifest_text, &error);
+   if (!manifest) return FailKit("The runtime kit information of " + own->tag + " is not valid.", error);
+   if (manifest->kit.kit_id != config_.kit_id || manifest->kit.manifest_sha256 != config_.kit_manifest_sha256)
+@@ -1289,6 +1347,16 @@
+   };
+   unzip.mode_for = AppMode;
+   unzip.folder_mode = 0777u;  // for the same reason as AppMode
++  if (config_.bundled_app) {
++    unzip.fix_mode = {};
++    unzip.folder_mode = 0755u;
++    unzip.mode_for = [](const std::string& name, unsigned mode) -> std::optional<unsigned> {
++      const auto top = name.substr(0, name.find('/'));
++      const auto& kept = KeptAppEntries();
++      if (std::find(kept.begin(), kept.end(), top) != kept.end() || (mode & 07000)) return {};
++      return mode & 0777u;  // The bundled kit manifest verifies each file mode.
++    };
++  }
+   unzip.log = [this](const std::string& line) { Log(line); };
+   unzip.progress = [this](std::uint64_t done, std::uint64_t total) {
+     Set([&](UpdateSnapshot& s) { s.done = done; s.total = total; });
+@@ -1302,6 +1370,16 @@
+     }
+     Fail("The Playden download could not be unpacked.", unpacked.error);
+     return false;
++  }
++  if (config_.bundled_app) {
++    const auto kit = config_.verify_kit ? config_.verify_kit(stage + "/runtime/base-kit") : std::nullopt;
++    bool reserved = false;
++    for (const auto& name : KeptAppEntries()) reserved |= Exists(stage + "/" + name);
++    if (reserved || !kit || *kit != manifest.kit.manifest_sha256) {
++      RemoveOwnedTree(stage);
++      Fail("The bundled update did not pass its storage or runtime check.", "portable package");
++      return false;
++    }
+   }
+   std::string param_text;
+   const auto param = ReadSmallFile(stage + "/sce_sys/param.json", &param_text)
+@@ -1361,9 +1439,13 @@
+   const std::string replaced_kit = config_.kits_root + "/.replaced-" + kit_id + "-" + stamp;
+   const auto log = [this](const std::string& line) { Log(line); };
+   // Saved before anything moves: if the process dies part way, the next start puts it back.
+-  const std::string going_back = ",\"version\":" + Quote(backup->version.ToString()) + ",\"from\":" +
++  const auto expected_boot = config_.bundled_app && config_.hash_file
++      ? config_.hash_file(backup->path + "/eboot.bin") : std::nullopt;
++  if (config_.bundled_app && !expected_boot) return false;
++  const std::string boot_field = expected_boot ? ",\"boot_hash\":" + Quote(*expected_boot) : std::string();
++  const std::string going_back = boot_field + ",\"version\":" + Quote(backup->version.ToString()) + ",\"from\":" +
+                                  Quote(config_.current.ToString()) + ",\"rolled_back\":\"yes\"";
+-  if (!SaveState("applied", going_back + ",\"backup\":" + Quote(replaced) + ",\"stage\":" + Quote(backup->path) +
++  if (!SaveState("applied", going_back + ",\"backup\":" + Quote(StorePath(replaced)) + ",\"stage\":" + Quote(StorePath(backup->path)) +
+                                 ",\"kit_id\":" + Quote(kit_id) + ",\"previous_kit\":" +
+                                 Quote(previous_kit.empty() ? std::string() : replaced_kit) + ",\"next_kit\":" +
+                                 Quote(previous_kit))) {
+@@ -1392,7 +1474,7 @@
+       kit_swapped = true;
+     }
+     MakeFolders(config_.work_root + "/replaced");
+-    swap = RestoreApp(config_.installed_root, backup->path, replaced, log);
++    swap = RestoreApp(config_.installed_root, backup->path, replaced, log, config_.bundled_app);
+     if (!swap.ok) {
+       if (kit_swapped) {
+         rename(installed_kit.c_str(), previous_kit.c_str());
+@@ -1428,9 +1510,20 @@
+   const std::string installed_kit = staged_kit_id_.empty() ? std::string() : config_.kits_root + "/" + staged_kit_id_;
+   const std::string previous_kit = config_.kits_root + "/.previous-" + staged_kit_id_ + "-" + stamp;
+   const auto log = [this](const std::string& line) { Log(line); };
++  const auto expected_boot = config_.bundled_app && config_.hash_file
++      ? config_.hash_file(staged_folder_ + "/eboot.bin") : std::nullopt;
++  if (config_.bundled_app) {
++    const auto kit = config_.verify_kit ? config_.verify_kit(staged_folder_ + "/runtime/base-kit") : std::nullopt;
++    if (!expected_boot || *expected_boot != staged_boot_hash_ || !kit || *kit != staged_kit_hash_) {
++      Fail("The staged WinBrew files changed. Download the update again.", "portable package");
++      unlink(StatePath().c_str());
++      return false;
++    }
++  }
++  const std::string boot_field = expected_boot ? ",\"boot_hash\":" + Quote(*expected_boot) : std::string();
+   const auto applied = [&](bool kit_moved) {
+-    return ",\"version\":" + Quote(staged_version_.ToString()) + ",\"from\":" + Quote(config_.current.ToString()) +
+-           ",\"backup\":" + Quote(backup) + ",\"stage\":" + Quote(staged_folder_) + ",\"notes\":" +
++    return boot_field + ",\"version\":" + Quote(staged_version_.ToString()) + ",\"from\":" + Quote(config_.current.ToString()) +
++           ",\"backup\":" + Quote(StorePath(backup)) + ",\"stage\":" + Quote(StorePath(staged_folder_)) + ",\"notes\":" +
+            Quote(Snapshot().notes) + ",\"notes_url\":" + Quote(Snapshot().notes_url) + ",\"kit_id\":" +
+            Quote(staged_kit_id_) + ",\"previous_kit\":" + Quote(kit_moved ? previous_kit : std::string()) +
+            ",\"next_kit\":" + Quote(kit_moved ? staged_kit_ : std::string());
+@@ -1469,7 +1562,7 @@
+       kit_swapped = true;
+     }
+     MakeFolders(config_.work_root + "/backup");
+-    swap = SwapApp(config_.installed_root, staged_folder_, backup, log);
++    swap = SwapApp(config_.installed_root, staged_folder_, backup, log, config_.bundled_app);
+     if (!swap.ok) {
+       if (kit_swapped) {
+         rename(installed_kit.c_str(), staged_kit_.c_str());
+--- a/src/update/update_service.h
++++ b/src/update/update_service.h
+@@ -22,7 +22,10 @@
+ // listed at UpdateConfig::nightly_site, whichever is newest.
+ enum class UpdateTrack { kStable, kBeta, kNightly };
+ 
++#define PLAYDEN_BUNDLED_APP_UPDATE 1
+ struct UpdateConfig {
++  bool bundled_app = false;
++  std::function<bool(std::string_view, std::string*)> admit_manifest;
+   std::string latest_release_url;               // https://api.github.com/repos/<owner>/<repo>/releases/latest
+   std::string releases_page;                    // https://github.com/<owner>/<repo>/releases (release notes links)
+   std::string nightly_page;                     // where nightly builds and their notes are listed
+@@ -271,6 +274,8 @@
+   DownloadOptions Downloads(const std::string& part);
+   void Log(const std::string& line) const;
+   std::string StatePath() const;
++  std::string StorePath(const std::string& path) const;
++  std::string LoadPath(const std::string& stored, const std::string& parent) const;
+   bool SaveState(const std::string& phase, const std::string& extra = {});
+   std::string StagedFields() const;
+   bool PrepareWorkRoot();
+@@ -294,6 +299,7 @@
+   // The staged update (from this run or a previous one): app folder, version, and the staged kit
+   // folder with its kit id (empty when the installed kit is already the release's).
+   std::string staged_folder_;
++  std::string staged_boot_hash_, staged_kit_hash_;
+   Version staged_version_;
+   std::optional<Version> staged_base_;
+   std::string staged_kit_;

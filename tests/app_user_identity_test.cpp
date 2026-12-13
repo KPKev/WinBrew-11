@@ -62,6 +62,26 @@ int main() {
   assert(AdoptAndLower(0, true, paths).stage == AppUserStage::original_was_root);
   assert(owner("data/homebrew/FAKE78005/game-launch.json") == 0 && geteuid() == 0);
 
+  // Portable account startup must leave the legacy install completely intact.
+  mk("portable", 0755);
+  mk("portable/app-state", 0700);
+  const auto portable = p("portable/app-state");
+  AppUserPaths portable_paths{portable.c_str(), data.c_str(), true};
+  const auto portable_user = AdoptAndLower(1, true, portable_paths);
+  assert(portable_user.stage == AppUserStage::lowered && portable_user.adopted_now);
+  back_to_root();
+  assert(owner("portable/app-state") == 1 && owner("portable/app-state/.wine11-app-user-v1") == 1);
+  assert(lchown(portable.c_str(), 0, (gid_t)-1) == 0);
+  assert(lchown(p("portable/app-state/.wine11-app-user-v1").c_str(), 0, (gid_t)-1) == 0);
+  assert(chmod(p("portable/app-state/.wine11-app-user-v1").c_str(), 0644) == 0);
+  const auto moved_user = AdoptAndLower(1, true, portable_paths);
+  assert(moved_user.stage == AppUserStage::lowered && moved_user.adopted_now);
+  back_to_root();
+  assert(owner("portable/app-state") == 1 && owner("portable/app-state/.wine11-app-user-v1") == 1);
+  assert(mode("portable/app-state/.wine11-app-user-v1") == 0600);
+  assert(owner("private/desktop-settings.ini") == 0 && owner("data/homebrew/FAKE78005/game-launch.json") == 0);
+  assert(owner("data/wine11/wine11-games") == 0 && mode("data/wine11/wine11-games") == 0711);
+
   // A file owned by someone else blocks completion: stay root, no marker, nothing lost.
   file("private/foreign", 0600);
   assert(lchown(p("private/foreign").c_str(), 4321, (gid_t)-1) == 0);

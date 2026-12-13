@@ -19,6 +19,7 @@ flags=(-O2 -std=c11 -Wall -Wextra -Werror -D_DEFAULT_SOURCE -DWINE11_ADMISSION_T
     "-DWINE11_PUBLICATION_NATIVE_SOURCE=\"$source_root/native/pw_title_publication_native.inc\""
     "-DWINE11_UPSTREAM_ADMISSION_TEST=\"$source_root/tests/test_pw_title_publication_native.inc\""
     -Wno-misleading-indentation)
+portable_flags=("${flags[@]}")
 wraps=(open close write chmod fchmod mkdir unlink rename chown fchown ftruncate truncate fsync flock)
 for name in "${wraps[@]}"; do flags+=("-Wl,--wrap=$name"); done
 sources=(src/owner_admission/admission_observer.c tests/owner_admission_observer_test.c)
@@ -28,3 +29,5 @@ done
 sources+=("$source_root/third_party/mbedtls-publication/library/sha256.c")
 gcc "${flags[@]}" "${sources[@]}" -o build/admission-observer-test
 ./build/admission-observer-test
+gcc "${portable_flags[@]}" tests/portable_title_publication_test.c "${sources[@]:2}" -o build/portable-title-publication-test
+./build/portable-title-publication-test

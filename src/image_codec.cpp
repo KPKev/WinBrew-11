@@ -290,10 +290,10 @@ int file_open(const char *path, bool create) {
 #if defined(__PROSPERO__) || defined(WINE11_NATIVE_IMAGE_TEST)
   // Native flags use the payload SDK's FreeBSD ABI, also asserted in the
   // mocked native tests. Never truncate or open an existing copy for writing.
-  int fd = ww::privilege::run(
+  int fd = ww::privilege::run_path(path,
       [&] { return sceKernelOpen(path, create ? 0x0001 | 0x0200 | 0x0800 : 0, 0666); });
 #else
-  int fd = ww::privilege::run([&] {
+  int fd = ww::privilege::run_path(path, [&] {
     return ::WW_OPEN(path,
                      create ? O_WRONLY | O_CREAT | O_EXCL | O_BINARY
                             : O_RDONLY | O_BINARY,

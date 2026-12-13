@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "artwork.hpp"
+#include "store_details_013.hpp"
 #include "steam/backend/http_client.h"
 #include "steam/backend/json.h"
 #include "steam/store_details_service.h"
@@ -127,7 +128,7 @@ playden::steam::HttpResponse ArtworkService::Fetch(playden::steam::HttpClient& c
   auto valid = [app, kind](const playden::steam::HttpResponse& response) {
     if (!response.ok() || response.status_code != 200) return false;
     if (std::string(kind) == "details")
-      return bool(playden::steam::ParseStoreDetails(app, std::string(response.body.begin(), response.body.end())));
+      return bool(store_details::ParseStoreDetails(app, std::string(response.body.begin(), response.body.end())));
     if (std::string(kind) == "news")
       return parse_news(app, response.body).news_state != SteamNewsState::unavailable;
     return image_response(response);
@@ -154,6 +155,19 @@ playden::steam::HttpResponse ArtworkService::Fetch(playden::steam::HttpClient& c
     if (epoch == cache_epoch_) cache_.write(key, response.body);
   }
   return response;
+}
+playden::steam::HttpResponse ArtworkService::FetchStoreHeader(playden::steam::HttpClient& client,
+    const std::atomic<bool>& cancel, std::uint32_t app, const char* kind, std::uint64_t epoch) {
+  playden::steam::HttpRequest request;
+  request.url = playden::steam::StoreDetailsUrl(app);
+  request.timeout_ms = 5000;
+  request.max_response_bytes = 2 * 1024 * 1024;
+  const auto response = Fetch(client, request, cancel, app, "details", epoch);
+  if (cancel || !response.ok() || response.status_code != 200) return {};
+  const auto details = store_details::ParseStoreDetails(app, std::string(response.body.begin(), response.body.end()));
+  if (!details || details->header_url.empty()) return {};
+  request.url = details->header_url;
+  return Fetch(client, request, cancel, app, kind, epoch);
 }
 ArtworkService::~ArtworkService() {
   stopping_ = true;
@@ -250,6 +264,8 @@ void ArtworkService::RunCovers() {
         image.url = cdn + (preferred == 1 ? "header.jpg" : "library_600x900.jpg");
         response = Fetch(client, image, stopping_, app, "portrait", epoch);
       }
+      if (!image_response(response) && !stopping_)
+        response = FetchStoreHeader(client, stopping_, app, "portrait", epoch);
       std::lock_guard<std::mutex> lock(mutex_);
       if (epoch != cache_epoch_) {
         portrait_requested_.erase(app); continue;
@@ -279,6 +295,8 @@ void ArtworkService::RunCovers() {
       request.max_response_bytes = preferred == 2 ? 512 * 1024 : 2 * 1024 * 1024;
       response = Fetch(client, request, stopping_, app, "cover", epoch);
     }
+    if (!image_response(response) && !stopping_)
+      response = FetchStoreHeader(client, stopping_, app, "cover", epoch);
     std::lock_guard<std::mutex> lock(mutex_);
     if (epoch != cache_epoch_) { cover_requested_.erase(app); continue; }
     if (image_response(response)) {
@@ -412,6 +430,11 @@ void ArtworkService::Run() {
     auto publish = [this, app, serial, epoch](SteamArtwork&& part) {
       std::lock_guard<std::mutex> lock(mutex_);
       if (requested_ != app || request_serial_ != serial || epoch != cache_epoch_) return;
+      if (part.details_complete) {
+        artwork_.details_complete = true;
+        artwork_.store_notes = std::move(part.store_notes);
+      }
+      if (part.hero_unavailable) artwork_.hero_unavailable = true;
       if (!part.hero.empty()) artwork_.hero = std::move(part.hero);
       if (!part.logo.empty()) artwork_.logo = std::move(part.logo);
       if (!part.description.empty()) artwork_.description = std::move(part.description);
@@ -455,7 +478,12 @@ void ArtworkService::Run() {
       }
       if (*cancel) break;
     }
-    if (!artwork.hero.empty()) publish(std::move(artwork));
+    if (artwork.hero.empty() && !*cancel) {
+      auto response = FetchStoreHeader(client, *cancel, app, "hero", epoch);
+      if (image_response(response)) artwork.hero = std::move(response.body);
+    }
+    artwork.hero_unavailable = artwork.hero.empty();
+    if (!*cancel) publish(std::move(artwork));
     });
     std::thread details_worker([&] {
     playden::steam::HttpClient client(ca_);
@@ -467,8 +495,18 @@ void ArtworkService::Run() {
       auto response = fetch(client, request, "details");
       if (response.ok() && response.status_code == 200 && !*cancel) {
         const std::string body(response.body.begin(), response.body.end());
-        if (auto details = playden::steam::ParseStoreDetails(app, body)) {
+        if (auto details = store_details::ParseStoreDetails(app, body)) {
           artwork.description = std::move(details->description);
+          auto add_note = [&](const std::string& note) {
+            if (note.empty()) return;
+            if (!artwork.store_notes.empty()) artwork.store_notes += "  ";
+            artwork.store_notes += news_text(note, 384, false);
+          };
+          if (details->controller_support == "full") add_note("Full controller support.");
+          if (details->controller_support == "partial") add_note("Partial controller support.");
+          if (details->vac) add_note("Valve Anti-Cheat enabled.");
+          add_note(details->account_notice);
+          add_note(details->drm_notice);
           if (artwork.description.size() > 1024) artwork.description.resize(1024);
           for (const auto& genre : details->genres) {
             if (artwork.genres.size() >= 256) break;
@@ -478,7 +516,8 @@ void ArtworkService::Run() {
         }
       }
     }
-    if (!artwork.description.empty() || !artwork.genres.empty()) publish(std::move(artwork));
+    artwork.details_complete = true;
+    if (!*cancel) publish(std::move(artwork));
     });
     std::thread news_worker([&] {
       playden::steam::HttpClient client(ca_);

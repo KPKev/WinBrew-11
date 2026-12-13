@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""Author and verify portable compatibility runtimes using reviewed source outputs."""
+from pathlib import Path, PurePosixPath
+import argparse
+import hashlib
+import json
+
+import prepare_blender_runtime as blender
+import prepare_cs2_runtime as cs2
+
+ROOT = Path(__file__).resolve().parents[1]
+RECIPE = ROOT / "assets/portable-compatibility.json"
+HEADER = ROOT / "src/steam_integration/portable_compatibility_files.hpp"
+RUNTIMES = ((cs2, 730, "cs2-019.1-portable.1"), (blender, 365670, "blender-019.3-portable.1"))
+REBUILT = tuple(
+    f"lib/wine/i386-windows/{name}.dll" for name in ("d3d11", "faultrep", "secur32", "vcruntime140", "winmm")
+) + tuple(f"lib/wine/x86_64-windows/{name}.dll" for name in ("dsrole", "propsys"))
+BLENDER_TITLE = ("title/eboot.bin", "title/native-title-build.json")
+BLENDER_REMOVED = ("title/lapy.elf", "title/lapy-manifest.json")
+INVENTORY = "runtime-inventory.json"
+MANIFEST = "vapor-runtime.json"
+TITLE_RECEIPT = "title/vapor-compatibility.json"
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def file_sha(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def json_bytes(value):
+    return (json.dumps(value, indent=2, sort_keys=True) + "\n").encode()
+
+
+def entry(path, data, mode):
+    return dict(path=path, size=len(data), sha256=sha(data), mode=mode)
+
+
+def policy_for(app_id):
+    for policy, app, revision in RUNTIMES:
+        if app_id == app:
+            return policy, revision
+    raise ValueError("Unsupported portable runtime")
+
+
+def project_manifest(spec):
+    policy, revision = policy_for(spec["app_id"])
+    policy.check_header()
+    legacy = policy.MANIFEST.read_bytes()
+    if sha(legacy) != spec["legacy_manifest_sha256"] or sha(legacy) != policy.MANIFEST_SHA256:
+        raise ValueError("Portable compatibility input has an unexpected legacy manifest")
+    manifest = json.loads(legacy)
+    expected = set(REBUILT) | {INVENTORY}
+    if policy is blender:
+        expected.update(BLENDER_TITLE)
+    replacements = {item["path"]: item for item in spec["replacements"]}
+    if set(replacements) != expected or len(replacements) != len(spec["replacements"]):
+        raise ValueError("Portable replacement list differs")
+    for group in ("files", "title_files"):
+        if group in manifest:
+            manifest[group] = [
+                replacements.get(old["path"], old) for old in manifest[group]
+                if policy is not blender or old["path"] not in BLENDER_REMOVED
+            ]
+    manifest["id"] = revision
+    manifest["qualification"] = {"delivery": "portable candidate", "console_tested": False}
+    manifest["compatibility_build"] = {
+        "legacy_manifest_sha256": policy.MANIFEST_SHA256,
+        "wine": "490f6d5dcbb2a5047345b8af88d114bbcaad69a8",
+        "prospero": "7537eb0113b438e8dc0730e594fa0743203bc7c9",
+        "rebuilt_pe_files": list(REBUILT),
+    }
+    return manifest
+
+
+def recipe():
+    specs = json.loads(RECIPE.read_bytes())["runtimes"]
+    if [spec["app_id"] for spec in specs] != [730, 365670]:
+        raise ValueError("Portable runtime recipe is incomplete")
+    for spec in specs:
+        raw = json_bytes(project_manifest(spec))
+        if entry(MANIFEST, raw, "0644") != spec["manifest"]:
+            raise ValueError("Portable manifest pin differs from the reviewed recipe")
+    if HEADER.read_text() != render_header(specs):
+        raise ValueError("Portable compatibility pins and compiled header differ")
+    return specs
+
+
+def package_entries():
+    for spec in recipe():
+        policy, _ = policy_for(spec["app_id"])
+        manifest = project_manifest(spec)
+        all_entries = manifest["files"] + [spec["manifest"]] + manifest.get("title_files", [])
+        if policy is blender:
+            all_entries.append(dict(spec["manifest"], path=TITLE_RECEIPT))
+        for item in all_entries:
+            yield policy.PREFIX + item["path"], item["sha256"], int(item["mode"], 8)
+        for name, path in policy.notice_files().items():
+            yield name, file_sha(path), 0o644
+
+
+def overlays(root):
+    """Yield only the exact verified runtime changes. Open no baseline binary."""
+    replaced, removed = {}, set()
+    for spec in recipe():
+        policy, _ = policy_for(spec["app_id"])
+        required = list(spec["replacements"]) + [spec["manifest"]]
+        if policy is blender:
+            required.append(dict(spec["manifest"], path=TITLE_RECEIPT))
+            removed.update(policy.PREFIX + path for path in BLENDER_REMOVED)
+        for item in required:
+            name = policy.PREFIX + item["path"]
+            path = root / name
+            if path.is_symlink() or not path.is_file() or path.stat().st_size != item["size"] or file_sha(path) != item["sha256"]:
+                raise ValueError("Portable runtime input differs: " + name)
+            replaced[name] = path
+    return replaced, removed
+
+
+def render_header(specs):
+    rows = [
+        "// Generated by tools/portable_compatibility.py.",
+        "#pragma once",
+        '#include "blender_runtime_files.hpp"',
+        '#include "cs2_runtime_files.hpp"',
+        "#include <algorithm>",
+        "namespace ww::steam_integration {",
+        "inline void ConfigurePortableCompatibility(playden::runtime::FilesystemPackageInstaller& installer,",
+        "                                           const std::filesystem::path& runtime) {",
+    ]
+    for spec in specs:
+        policy, revision = policy_for(spec["app_id"])
+        name = "blender" if policy is blender else "cs2"
+        rows.append(f"  auto {name} = {name.capitalize()}RuntimeFiles();")
+        if policy is blender:
+            rows[-1] = "  auto blender = BlenderRuntimeFiles();"
+            rows += [
+                "  auto title = BlenderTitleFiles();",
+                '  std::erase_if(title, [](const auto& file) {',
+                '    return file.path == "title/lapy.elf" || file.path == "title/lapy-manifest.json";',
+                "  });",
+            ]
+        elif policy is cs2:
+            rows[-1] = "  auto cs2 = Cs2RuntimeFiles();"
+        for item in spec["replacements"] + [spec["manifest"]]:
+            key = item["path"]
+            group = "title" if key.startswith("title/") else name
+            line = f'{{"{key}", {item["size"]}, "{item["sha256"]}", {item["mode"]}}}'
+            rows.append(f'  for (auto& file : {group}) if (file.path == "{key}") file = {line};')
+        pin = spec["manifest"]["sha256"]
+        if policy is blender:
+            rows += [
+                f'  for (auto& file : title) if (file.path == "{TITLE_RECEIPT}")',
+                f'    file = {{"{TITLE_RECEIPT}", {spec["manifest"]["size"]}, "{pin}", 0644}};',
+            ]
+        subdir = policy.PREFIX.removeprefix("runtime/").rstrip("/")
+        args = f"{name}, title" if policy is blender else name
+        rows.append(f'  installer.SetGameRuntimeOverride({{{spec["app_id"]}, runtime / "{subdir}", "{revision}", "{pin}", {args}}});')
+    return "\n".join(rows + ["}", "}"]) + "\n"
+
+
+def author(base, audited, built, launcher, output):
+    if output.exists():
+        raise FileExistsError("Choose a new portable overlay output")
+    audit = json.loads(audited.read_bytes())
+    rebuilt = {item["path"]: item for item in audit["outputs"]}
+    if audit["source_archive_sha256"] != "8ebdc6cd0025e018f757c55977e6ea1b299777d4ba0905b98b1d00117521f809":
+        raise ValueError("Unexpected rebuilt Wine source receipt")
+    native = json.loads((launcher / "native-title-build.json").read_bytes())
+    if not native["any_title"] or not native["managed_descriptor_required"] or native["eboot_sha256"] != file_sha(launcher / "eboot.bin"):
+        raise ValueError("Portable Blender launcher provenance differs")
+    if native["title_rule"] != {"allow_list": "/data/wine11/title-rule/allow-list", "prefix": "FAKE78"}:
+        raise ValueError("Portable Blender launcher must use the standard game title rule")
+    specs = []
+    for policy, app_id, _ in RUNTIMES:
+        policy.check_header()
+        legacy = json.loads(policy.MANIFEST.read_bytes())
+        previous = {item["path"]: item for item in legacy["files"] + legacy.get("title_files", [])}
+        old_inventory = (base / policy.PREFIX / INVENTORY).read_bytes()
+        if sha(old_inventory) != previous[INVENTORY]["sha256"]:
+            raise ValueError("Legacy runtime inventory pin differs")
+        inventory = json.loads(old_inventory)
+        spec = dict(app_id=app_id, legacy_manifest_sha256=policy.MANIFEST_SHA256, replacements=[])
+        payload = {}
+        for path in REBUILT:
+            arch, leaf = PurePosixPath(path).parts[-2:]
+            target = built / "dlls" / Path(leaf).stem / arch / leaf
+            blob = target.read_bytes()
+            receipt = rebuilt[path]
+            previous_pin = previous[path]["sha256"]
+            name = "blender" if policy is blender else "cs2"
+            if (sha(blob) != receipt["sha256"] or len(blob) != receipt["bytes"] or
+                    inventory[path] != previous_pin or receipt["published_digests"][name] != previous_pin):
+                raise ValueError("Wine module provenance differs: " + path)
+            payload[path] = blob
+            inventory[path] = receipt["sha256"]
+        payload[INVENTORY] = json_bytes(inventory)
+        if policy is blender:
+            payload.update({path: (launcher / Path(path).name).read_bytes() for path in BLENDER_TITLE})
+        spec["replacements"] = [entry(path, blob, previous[path]["mode"]) for path, blob in sorted(payload.items())]
+        raw = json_bytes(project_manifest(spec))
+        spec["manifest"] = entry(MANIFEST, raw, "0644")
+        payload[MANIFEST] = raw
+        if policy is blender:
+            payload[TITLE_RECEIPT] = raw
+        for path, blob in payload.items():
+            target = output / policy.PREFIX / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(blob)
+        specs.append(spec)
+    RECIPE.write_bytes(json_bytes({"runtimes": specs}))
+    HEADER.write_text(render_header(specs), encoding="utf-8", newline="\n")
+    overlays(output)
+    print("PASS: authored portable compatibility pins and overlay")
+
+
+if __name__ == "__main__":
+    cli = argparse.ArgumentParser(description=__doc__)
+    for option in ("base", "audit", "built", "launcher", "output"):
+        cli.add_argument("--" + option, required=True, type=Path)
+    args = cli.parse_args()
+    author(args.base, args.audit, args.built, args.launcher, args.output)

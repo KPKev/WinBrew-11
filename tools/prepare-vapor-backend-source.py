@@ -14,12 +14,18 @@ root = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--upstream', type=Path, default=root/'vendor/playden-backend')
 parser.add_argument('--output', type=Path, default=root/'build/vapor-backend-source')
+parser.add_argument('--third-party', type=Path, default=root/'vendor/playden-source/third_party',
+                    help='Existing pinned Playden dependency tree for an isolated checkout')
 args = parser.parse_args()
 recipe = root/'runtime-patches/playden-0.11'
 spec = json.loads((recipe/'source.json').read_text())
-patch = recipe/'vapor.patch'
-if hashlib.sha256(patch.read_bytes()).hexdigest() != spec['patch_sha256']:
-    raise SystemExit('Reviewed backend patch changed; review and regenerate its receipt.')
+patches = []
+for name, digest in [('vapor.patch', 'patch_sha256'), ('portable-runtime.patch', 'portable_patch_sha256')]:
+    # The reviewed receipts refer to LF bytes, including on Windows checkouts.
+    data = (recipe/name).read_bytes().replace(b'\r\n', b'\n')
+    if hashlib.sha256(data).hexdigest() != spec[digest]:
+        raise SystemExit(f'Reviewed backend patch {name} changed; review and regenerate its receipt.')
+    patches.append(data)
 revision = subprocess.check_output(['git','-C',str(args.upstream),'rev-parse','HEAD'], text=True).strip()
 if revision != spec['upstream']:
     raise SystemExit('Unexpected Playden revision')
@@ -33,8 +39,10 @@ for name in ('CMakeLists.txt','dependencies.lock.json'):
     shutil.copy2(args.upstream/name,args.output/name)
 # All portable third-party sources retain their original pinned hashes. Native
 # network archive hashes in the patch refer to our separately qualified SDK build.
-shutil.copytree(root/'vendor/playden-source/third_party',args.output/'third_party')
-subprocess.run(['patch','--batch','--fuzz=0','-p1','-i',str(patch)],cwd=args.output,check=True)
+shutil.copytree(args.third_party,args.output/'third_party')
+for data in patches:
+    subprocess.run(['patch','--batch','--fuzz=0','-p1'],input=data,cwd=args.output,check=True)
+shutil.copy2(root/'tests/playden_portable_runtime_test.cpp', args.output/'tests/playden_portable_runtime_test.cpp')
 integration = root/'src/steam_integration'
 for source in integration.glob('*.hpp'):
     shutil.copy2(source,args.output/'src'/source.name)

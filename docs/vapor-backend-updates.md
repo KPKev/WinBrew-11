@@ -13,11 +13,11 @@ The small gold text above **Preparing** shows the actual setup step and elapsed 
 
 After a runtime update, Play checks every game's owned title/runtime version. An older Ready game reaches preparation again so the host can refresh it automatically, preserving its bottle and scoped runtime selection.
 
-## Package policy
+## Legacy package policy
 
 The checker uses the public Playden latest-release endpoint for upstream discovery and KPKev/WinBrew-11's latest release for installable packages. The latter must include `vapor-backend-update.json`, a complete `PPSA77382/` app ZIP, and its matched runtime ZIP. The updater checks the release hashes, app identity and version, kit manifest and Vapor integration contract before staging. Manifest admission runs after HTTP redirects have finished.
 
-The current migration derives Playden 0.11.0 (`7d30aaa7dc3011561eae728badc133a6bcc7f73b`) and kit 0.28. It retains WinBrew's namespace, metadata launch fixes, Blender shared folders and CS2/Blender scoped runtimes. The experimental upstream Steam host is not a claim that Dungeon Defenders II's online login works.
+The last deployed migration derives Playden 0.11.0 (`7d30aaa7dc3011561eae728badc133a6bcc7f73b`) and kit 0.28. It retains WinBrew's namespace, metadata launch fixes, Blender shared folders and CS2/Blender scoped runtimes. The experimental upstream Steam host is not a claim that Dungeon Defenders II's online login works.
 
 Public backend updates are qualified builds. Merely discovering a newer upstream source revision does not compile and qualify it on the PS5. A publisher must build the compatible package first; users then install that package from Vapor without rebuilding it themselves.
 
@@ -27,7 +27,26 @@ NativeSession confirms or recovers an update before constructing account, downlo
 
 Saved download jobs wait for sign-in and the initial library load before taking the credential guard. They remain normal waiting jobs that can be paused or canceled. The controller keeps the latest library request identity after completion so Playden 0.11's later library updates can add newly resolved entries. Licensed desktop applications, including Blender, are admitted by metadata; HTTPS app-info lookup and name caching use the verified CA and private Vapor storage.
 
+## Portable installations
+
+The portable updater reads `vapor-portable-update.json` from a compatible WinBrew release. The manifest names the same ZIP for WinBrew and the base kit. In that ZIP, the app starts at `PPSA77382/` and the kit at `PPSA77382/runtime/base-kit/`. Vapor verifies the kit and preserves the installed `userdata` tree during apply and rollback.
+
+An existing build with the older updater needs a complete compatible executable for its first upgrade. Starting WinBrew from its existing folder or changing only the kit leaves the linked backend and updater in place.
+
+For later releases, `tools/prepare-vapor-portable-release.py` checks an independently built one-folder ZIP and writes `vapor-portable-update.json` plus `package-hashes.json`. It verifies the title and version, a bundled kit against every file in its manifest, the executable mode, and the absence of user state in the archive. The tool does not build or copy the application.
+
+```sh
+python3 tools/prepare-vapor-portable-release.py \
+  --archive WinBrew-11-v1.19.0.zip --output build/portable-release-metadata \
+  --version 1.19.0 --min-from 1.18.0 --backend-version 0.13.0 \
+  --source-revision 7be4f0725155d6601e41ff060b9d15b289bd1ac1
+```
+
+Without a qualification receipt, the generated manifest is a non-installable candidate. A receipt for the exact ZIP, executable, kit manifest, backend revision and tested console workflow can be passed with `--qualification`. The tool checks that assertion against the archive hashes; it cannot perform or substitute for console qualification. Publishing the compatible ZIP and manifest in a WinBrew release is a separate step.
+
 ## Building and maintaining the integration
+
+The steps below describe the existing 0.11.0 separate-kit build path. They do not build the 0.13.0 portable replacement. The pinned 0.13.0 userspace source is prepared with `tools/prepare-vapor-013-userspace.sh` and exercised with `tools/test-vapor-013-host.sh`; the exact six console network archives are checked with `tools/verify-steam-network.py`. See `evidence/vapor-013-transport-and-client-build.md` for the verified scope and remaining full-title limitation.
 
 Keep the repository's build/git/console coordination locks. The legacy `vendor/playden-source` checkout supplies the preserved SDK and qualified networking inputs; the additional `playden-backend` dependency is pristine upstream source.
 

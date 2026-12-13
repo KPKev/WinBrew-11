@@ -33,12 +33,15 @@ std::optional<playden::update::Version> InstalledVaporVersion(const std::string&
   }
   return base;
 }
-bool ValidateBackendManifest(std::string_view bytes, std::string* error) {
+static bool ValidatePackage(std::string_view bytes, std::string* error, bool bundled) {
   const auto fail = [&](const char* text) { if (error) *error = text; return false; };
   const auto manifest = playden::update::ParseUpdateManifest(bytes, error);
   if (!manifest) return false;
   if (manifest->title_id != "PPSA77382" || manifest->app_prefix != "PPSA77382/" ||
       manifest->kit.kit_id != "playden-kit") return fail("This package is not for Vapor.");
+  if (bundled && (manifest->kit.asset != manifest->app_asset ||
+                  manifest->kit.prefix != manifest->app_prefix + "runtime/base-kit/"))
+    return fail("A portable Vapor update must include its runtime kit in the WinBrew archive.");
   const auto doc = playden::steam::json::Parse(bytes);
   const auto* contract = doc ? doc->Find("vapor_backend") : nullptr;
   if (!contract || !contract->is_object()) return fail("No Vapor compatibility contract.");
@@ -47,11 +50,14 @@ bool ValidateBackendManifest(std::string_view bytes, std::string* error) {
   if (number("schema") != 1 || number("frontend_abi") != BackendFrontendAbi)
     return fail("This update needs a different Vapor integration.");
   if (!HexRevision(string("source_revision")) || !playden::update::ParseVersion(string("upstream_version")) ||
-      string("runtime_revision") != manifest->kit.revision || string("package_kind") != "complete-winbrew")
+      string("runtime_revision") != manifest->kit.revision || string("package_kind") != (bundled ? "portable-winbrew" : "complete-winbrew"))
     return fail("Incomplete Vapor backend/runtime compatibility information.");
   if (string("qualification") != "ps5-13.60-reviewed")
     return fail("This backend has not been qualified for this console integration.");
   return true;
+}
+bool ValidateBackendManifest(std::string_view bytes, std::string* error) {
+  return ValidatePackage(bytes, error, false);
 }
 BackendUpdates::BackendUpdates(playden::update::UpdateConfig config, std::string installed)
     : fetch_(config.fetch), release_url_(config.latest_release_url) {
@@ -60,16 +66,23 @@ BackendUpdates::BackendUpdates(playden::update::UpdateConfig config, std::string
   if (release_url_ != VaporRelease || !config.local_release_dir.empty())
     throw std::invalid_argument("Unexpected Vapor update channel");
   const auto transport = config.fetch;
-  config.admit_manifest = ValidateBackendManifest;
-  config.fetch = [transport](const playden::steam::HttpRequest& input, const std::atomic<bool>& cancel) {
+  bool bundled = false;
+#ifdef PLAYDEN_BUNDLED_APP_UPDATE
+  bundled = config.bundled_app;
+#endif
+  if (bundled) manifest_asset_ = PortableManifestAsset;
+  config.admit_manifest = [bundled](std::string_view json, std::string* error) {
+    return ValidatePackage(json, error, bundled);
+  };
+  config.fetch = [transport, asset = manifest_asset_, bundled](const playden::steam::HttpRequest& input, const std::atomic<bool>& cancel) {
     auto request = input;
     const std::string old = "playden-update.json";
     const auto at = request.url.rfind(old);
     const bool manifest = at != std::string::npos && at + old.size() == request.url.size();
-    if (manifest) request.url.replace(at, old.size(), BackendManifestAsset);
+    if (manifest) request.url.replace(at, old.size(), asset);
     auto response = transport(request, cancel);
     if (manifest && response.ok() && response.status_code == 200 &&
-        !ValidateBackendManifest(std::string_view(reinterpret_cast<const char*>(response.body.data()), response.body.size()), nullptr)) {
+        !ValidatePackage(std::string_view(reinterpret_cast<const char*>(response.body.data()), response.body.size()), nullptr, bundled)) {
       response.error = playden::steam::HttpError::kProtocolError;
       response.body.clear();
     }
@@ -78,8 +91,8 @@ BackendUpdates::BackendUpdates(playden::update::UpdateConfig config, std::string
     if (request.url == VaporRelease && response.ok() && response.status_code == 200) {
       std::string json(response.body.begin(), response.body.end());
       std::size_t position = 0;
-      while ((position = json.find(BackendManifestAsset, position)) != std::string::npos) {
-        json.replace(position, std::strlen(BackendManifestAsset), old);
+      while ((position = json.find(asset, position)) != std::string::npos) {
+        json.replace(position, asset.size(), old);
         position += old.size();
       }
       response.body.assign(json.begin(), json.end());
@@ -88,16 +101,22 @@ BackendUpdates::BackendUpdates(playden::update::UpdateConfig config, std::string
   };
   update_ = std::make_unique<playden::update::UpdateService>(std::move(config));
 }
+// The bundled portable kit and user data live inside the application. Its
+// release checker must never invoke the legacy separate-kit swap or recovery.
+BackendUpdates::BackendUpdates(playden::update::Fetch release_fetch, std::string installed)
+    : fetch_(std::move(release_fetch)), release_url_(VaporRelease) {
+  status_.installed_backend = std::move(installed);
+}
 BackendUpdates::~BackendUpdates() { Shutdown(); }
-void BackendUpdates::Start() { update_->Start(); Check(); }
+void BackendUpdates::Start() { if (update_) update_->Start(); Check(); }
 void BackendUpdates::Shutdown() {
   cancel_ = true;
   if (checker_.joinable()) checker_.join();
-  update_->Shutdown();
+  if (update_) update_->Shutdown();
 }
 bool BackendUpdates::Check() {
   if (checking_.exchange(true)) return false;
-  const auto phase = update_->Snapshot().phase;
+  const auto phase = update_ ? update_->Snapshot().phase : playden::update::UpdatePhase{};
   if (phase == playden::update::UpdatePhase::kDownloading || phase == playden::update::UpdatePhase::kUnpacking ||
       phase == playden::update::UpdatePhase::kStaged) { checking_ = false; return false; }
   if (checker_.joinable()) checker_.join();
@@ -113,7 +132,7 @@ bool BackendUpdates::Check() {
       const auto upstream = upstream_bytes ? playden::update::ParseRelease(*upstream_bytes, &error) : std::nullopt;
       const auto compatible_bytes = playden::update::FetchSmall(release_url_, 512 << 10, options, "application/vnd.github+json", &error);
       const auto compatible = compatible_bytes ? playden::update::ParseRelease(*compatible_bytes, &error) : std::nullopt;
-      const bool packaged = compatible && compatible->Find(BackendManifestAsset);
+      const bool packaged = compatible && compatible->Find(manifest_asset_);
       {
         std::lock_guard lock(mutex_);
         if (upstream) status_.latest_upstream = upstream->version.ToString();
@@ -122,11 +141,14 @@ bool BackendUpdates::Check() {
         status_.phase = newer ? BackendUpdatePhase::upstream_available : BackendUpdatePhase::current;
         status_.message = newer ? "New Playden backend found. Waiting for a compatible Vapor package."
                                : "No newer compatible Vapor backend package is available.";
-        if (!upstream_bytes || !compatible_bytes) {
+        if (!update_) status_.message = newer
+            ? "New Playden release found. This installation requires a portable WinBrew update."
+            : "Running the latest published Playden backend.";
+        if (!upstream || !compatible) {
           status_.phase = BackendUpdatePhase::failed; status_.message = "Could not check updates. Try again when connected.";
         }
       }
-      if (packaged && !cancel_) update_->Check(false);
+      if (update_ && packaged && !cancel_) update_->Check(false);
       checking_ = false;
     });
   } catch (...) {
@@ -139,6 +161,7 @@ bool BackendUpdates::Check() {
 BackendUpdateStatus BackendUpdates::Snapshot() const {
   std::lock_guard lock(mutex_);
   auto result = status_;
+  if (!update_) return result;
   const auto state = update_->Snapshot();
   result.rollback_available = !state.previous.empty();
   if (state.available != playden::update::Version{}) result.available_package = state.available.ToString();
@@ -173,12 +196,12 @@ BackendUpdateStatus BackendUpdates::Snapshot() const {
   return result;
 }
 bool BackendUpdates::Install() {
-  if (Snapshot().phase != BackendUpdatePhase::available || checking_ || update_->Busy()) return false;
+  if (!update_ || Snapshot().phase != BackendUpdatePhase::available || checking_ || update_->Busy()) return false;
   update_->Install(); return true;
 }
 std::function<bool()> BackendUpdates::RestartAction(bool rollback) {
   const auto state = Snapshot();
-  if (checking_ || update_->Busy() || (rollback ? !state.rollback_available : state.phase != BackendUpdatePhase::staged)) return {};
+  if (!update_ || checking_ || update_->Busy() || (rollback ? !state.rollback_available : state.phase != BackendUpdatePhase::staged)) return {};
   if (rollback) update_->RequestRollback(); else update_->RequestRestart();
   return [self = shared_from_this()] { self->Shutdown(); return self->update_->ApplyAtQuit(); };
 }

@@ -11,12 +11,14 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import portable_compatibility
 
 root = Path(__file__).resolve().parents[1]
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('--source',required=True,type=Path)
 p.add_argument('--native-build',required=True,type=Path)
 p.add_argument('--output',required=True,type=Path)
+p.add_argument('--portable-storage', action='store_true')
 args=p.parse_args()
 source=args.source.resolve(); native_build=args.native_build.resolve(); out=args.output.resolve()
 out.mkdir(parents=True,exist_ok=True)
@@ -26,7 +28,20 @@ env=os.environ.copy();env.update(LLVM_CONFIG=str(llvm/'lib/llvm-18/bin/llvm-conf
 subprocess.run(['python3','tools/hash-steam-native-snapshot.py','verify'],cwd=root,check=True)
 subprocess.run(['python3','tools/verify-steam-tested-inputs.py'],cwd=root,check=True)
 ui=root/'build/steam-native-experiment'
-names='runtime backend_updates artwork controller downloads ready_launch preparation launch_details ui_adapter remember_setting controller_layouts cloud_runtime cloud_preflight redist_fetch vapor_title_remover uninstall_journal uninstall_registry uninstall_quarantine protected_uninstall title_removal playden_title_removal_host uninstall_flow title_absence native_title_absence vapor_game_cleanup native_paths native_session native_trust native_startup native_bridge native_app_mount native_game_runtime playden_launch_host playden_preparation_host cloud_launch_gate native_host_config native_kit_admission title_list_writer title_list_merge dedicated_title_list native_game_startup native_title_provision app_user_identity vapor_privilege'.split()
+portable_entry = 'ww::steam_integration::kPortableStorage, data_dir' in (ui/'src/ps5.cpp').read_text()
+if args.portable_storage != portable_entry:
+    raise SystemExit('The native UI snapshot and requested storage layout differ')
+if portable_entry and 'PLAYDEN_RUNTIME_PORTABLE_NAMESPACE' not in (source/'src/homebrew/runtime_host.hpp').read_text():
+    raise SystemExit('Portable startup requires the portable game-host backend')
+portable_specs = portable_compatibility.recipe() if portable_entry else []
+if portable_entry:
+    header = source/'src'/portable_compatibility.HEADER.name
+    if header.read_bytes() != portable_compatibility.HEADER.read_bytes():
+        raise SystemExit('The prepared backend uses different portable runtime pins')
+    runtime_host = (native_build/'libplayden_homebrew_runtime_host.a').read_bytes()
+    if any(spec['manifest']['sha256'].encode() not in runtime_host for spec in portable_specs):
+        raise SystemExit('The native backend was not compiled with the portable runtime pins')
+names='runtime backend_updates artwork controller downloads ready_launch preparation launch_details ui_adapter remember_setting controller_layouts cloud_runtime cloud_preflight redist_fetch vapor_title_remover uninstall_journal uninstall_registry uninstall_quarantine protected_uninstall title_removal playden_title_removal_host uninstall_flow title_absence native_title_absence vapor_game_cleanup native_paths native_session portable_state_migration portable_game_migration native_trust native_startup native_bridge native_app_mount native_game_runtime playden_launch_host playden_preparation_host cloud_launch_gate native_host_config native_kit_admission title_list_writer title_list_merge dedicated_title_list native_game_startup native_title_provision app_user_identity vapor_privilege'.split()
 jobs=[(root/'src/steam_integration'/f'{n}.cpp',out/f'{n}.o') for n in names]
 jobs += [(ui/'src/ps5.cpp',out/'ps5.o')]
 for n in ('artwork_backend','title_icon','artwork'):
@@ -79,5 +94,8 @@ def digest_file(path):
     return h.hexdigest()
 inputs={str(path.relative_to(root)):digest_file(path) for path,_ in jobs if path.is_relative_to(root)}
 inputs.update({str(path.relative_to(root)):digest_file(path) for path in native_build.glob('lib*.a')})
-(out/'candidate.json').write_text(json.dumps({'backend':'0.11.0','source':'7d30aaa7dc3011561eae728badc133a6bcc7f73b','sha256':digest_file(out/'app.elf'),'console_tested':False,'inputs':inputs},indent=2)+'\n')
+receipt = {'backend':'0.11.0','source':'7d30aaa7dc3011561eae728badc133a6bcc7f73b','sha256':digest_file(out/'app.elf'),'console_tested':False,'storage_layout':'portable-winbrew' if portable_entry else 'legacy','inputs':inputs}
+if portable_entry:
+    receipt['portable_compatibility_sha256'] = digest_file(portable_compatibility.RECIPE)
+(out/'candidate.json').write_text(json.dumps(receipt,indent=2)+'\n')
 print('PASS: complete native candidate linked:',out/'app.elf')

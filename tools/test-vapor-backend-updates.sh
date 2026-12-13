@@ -6,7 +6,7 @@ miniz=${VAPOR_BACKEND_MINIZ:-build/vapor-host-local-cmake/libplayden_miniz.a}
 out=${VAPOR_BACKEND_TEST_OUTPUT:-build/vapor-backend-upgrade/tests}
 mkdir -p "$out"
 g++ -std=c++20 -O1 -pthread -DPLAYDEN_VERSION='"0.18.0"' \
-  -I"$source/src" -I"$source/third_party/miniz" -I"$(dirname "$miniz")/generated" \
+  -I"$source/src" -I"$source/tests" -I"$source/third_party/miniz" -I"$(dirname "$miniz")/generated" \
   src/steam_integration/backend_updates.cpp tests/vapor_backend_updates_test.cpp \
   "$source"/src/update/{version,file_ops,zip_extract,release,asset_download,app_swap,update_service}.cpp \
   "$source/src/steam/backend/json.cpp" \

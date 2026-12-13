@@ -561,7 +561,7 @@ void Shell::new_document(int kind) {
 #ifdef _WIN32
     return _mkdir(path);
 #else
-    return ww::privilege::run([&] { return ::mkdir(path, 0700); });
+    return ww::privilege::run_path(path, [&] { return ::mkdir(path, 0700); });
 #endif
   };
   if (desktop_location) {

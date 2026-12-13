@@ -29,7 +29,12 @@ int pw_blender_default_backend(const char **argv, int argc, size_t capacity)
 
 int pw_blender_inline_editors(const char **argv, int argc, size_t capacity)
 {
-    if (!argv || argc < 2 || (size_t)argc >= capacity) return -1;
+    return pw_blender_inline_editors_expression(argv, argc, capacity, pw_blender_startup);
+}
+
+int pw_blender_inline_editors_expression(const char **argv, int argc, size_t capacity, const char *expression)
+{
+    if (!argv || !expression || argc < 2 || (size_t)argc >= capacity) return -1;
     int end=argc;
     for (int i=2; i<argc; ++i) {
         if (!argv[i]) return -1;
@@ -38,7 +43,7 @@ int pw_blender_inline_editors(const char **argv, int argc, size_t capacity)
     if ((size_t)argc+3 > capacity) return -1;
     memmove(argv+end+2, argv+end, (size_t)(argc-end)*sizeof(*argv));
     argv[end]="--python-expr";
-    argv[end+1]=pw_blender_startup;
+    argv[end+1]=expression;
     argv[argc+2]=NULL;
     return argc+2;
 }

@@ -4,20 +4,34 @@ Deletion means a recoverable rename into WinBrew's existing recycle format.
 No unlink fallback, recursive removal, external path access or project rewriting.
 """
 import os
+import re
 import stat
 import types
 import uuid
 
-ROOTS = tuple((r'Z:\data\WinBrew\Users\Default' + '\\' + name,
-               '/data/WinBrew/Users/Default/' + name) for name in ('Documents', 'Desktop'))
+FOLDERS = ('Documents', 'Desktop')
+
+
+def profile_roots(portable):
+    if portable is not None:
+        if not re.fullmatch(
+                r'/(?:data|mnt/(?:ext[01]|usb[0-7]))/homebrew/PPSA77382/userdata/app-state/Users/Default', portable):
+            raise ValueError('The portable WinBrew profile path is invalid')
+        return tuple(('Z:' + (portable + '/' + name).replace('/', '\\'), name)
+                     for name in FOLDERS)
+    return tuple((r'Z:\data\WinBrew\Users\Default' + '\\' + name,
+                  '/data/WinBrew/Users/Default/' + name) for name in FOLDERS)
+
+
+ROOTS = profile_roots(globals().get('WINBREW_PORTABLE_PROFILE'))
 
 
 def canonical(path):
     path = os.fsdecode(path)
-    for name in ('Documents', 'Desktop'):
+    for name, (root, _) in zip(FOLDERS, ROOTS):
         alias = 'C:\\users\\prospero\\' + name
         if path.lower() == alias.lower() or path.lower().startswith(alias.lower() + '\\'):
-            path = ROOTS[0 if name == 'Documents' else 1][0] + path[len(alias):]
+            path = root + path[len(alias):]
             break
     return os.path.abspath(path)
 
@@ -33,19 +47,20 @@ def inspect_path(path):
 
 def approved(path):
     path = canonical(path)
-    for root, unix_root in ROOTS:
+    for root, origin_root in ROOTS:
         root = os.path.abspath(root)
         if os.path.normcase(path).startswith(os.path.normcase(root + os.sep)):
             rel = os.path.relpath(path, root)
             parts = rel.split(os.sep)
-            if any(p in ('', '.', '..', '.winbrew-trash') for p in parts):
+            if any(p in ('', '.', '..') or p.lower() == '.winbrew-trash' or
+                   any(ch in p for ch in '\\\r\n') for p in parts):
                 break
             cursor = root
             inspect_path(cursor)
             for part in parts:
                 cursor = os.path.join(cursor, part)
                 inspect_path(cursor)
-            origin = unix_root + '/' + '/'.join(parts)
+            origin = origin_root + '/' + '/'.join(parts)
             if len(origin.encode('utf-8')) >= 1024:
                 raise ValueError('Path is too long for WinBrew recovery metadata')
             return path, root, origin
@@ -61,7 +76,11 @@ def recycle(item):
     path, root, origin, expected = item
     if approved(path) != (path, root, origin) or inspect_path(path) != expected:
         raise ValueError('The selected item changed; select it again')
-    store = os.path.join(root, '.winbrew-trash')
+    portable = not origin.startswith('/')
+    recycle_root = ROOTS[1][0] if portable else root
+    if not stat.S_ISDIR(inspect_path(recycle_root)[2]):
+        raise ValueError('WinBrew Desktop is unavailable')
+    store = os.path.join(recycle_root, '.winbrew-trash')
     try:
         os.mkdir(store)
     except FileExistsError:
@@ -77,7 +96,8 @@ def recycle(item):
     moved = False
     try:
         with open(marker, 'x', encoding='utf-8', newline='') as f:
-            f.write('WINBREW-ORIGIN-1\n' + origin)
+            version = 1 if origin.startswith('/') else 2
+            f.write(f'WINBREW-ORIGIN-{version}\n' + origin)
             f.flush()
             os.fsync(f.fileno())
         if inspect_path(path) != expected:
@@ -182,9 +202,8 @@ def install():
     for subkey in (r'Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders',
                    r'Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders'):
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER, subkey) as key:
-            for name, folder in (('Personal', 'Documents'), ('Desktop', 'Desktop')):
-                winreg.SetValueEx(key, name, 0, winreg.REG_SZ,
-                                 'Z:\\data\\WinBrew\\Users\\Default\\' + folder)
+            for name, (path, _) in zip(('Personal', 'Desktop'), ROOTS):
+                winreg.SetValueEx(key, name, 0, winreg.REG_SZ, path)
     bpy.utils.register_class(WINBREW_OT_recycle)
     bpy.app.handlers.load_post.append(after_load)
     redirect_actions()

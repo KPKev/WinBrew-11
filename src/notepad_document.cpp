@@ -40,13 +40,13 @@ int normalized(int value) {
 }
 int create_file(void *, const char *path, unsigned mode) {
 #ifdef __PROSPERO__
-  return normalized(ww::privilege::run(
+  return normalized(ww::privilege::run_path(path,
       [&] { return sceKernelOpen(path, O_WRONLY | O_CREAT | O_EXCL, int(mode)); }));
 #elif defined(_WIN32)
   return normalized(_open(path, _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY,
                           _S_IREAD | _S_IWRITE));
 #else
-  return normalized(ww::privilege::run([&] { return ::open(path, O_WRONLY | O_CREAT | O_EXCL, mode); }));
+  return normalized(ww::privilege::run_path(path, [&] { return ::open(path, O_WRONLY | O_CREAT | O_EXCL, mode); }));
 #endif
 }
 int64_t write_file(void *, int fd, const char *data, size_t size) {
@@ -63,13 +63,13 @@ int64_t write_file(void *, int fd, const char *data, size_t size) {
 }
 int set_permissions(void *, int fd, unsigned mode) {
 #ifdef __PROSPERO__
-  return normalized(ww::privilege::run([&] { return sceKernelFchmod(fd, mode); }));
+  return normalized(ww::privilege::run_owned_fd(fd, [&] { return sceKernelFchmod(fd, mode); }));
 #elif defined(_WIN32)
   (void)fd;
   (void)mode;
   return 0; // The replacement preserves a regular writable Windows file.
 #else
-  return normalized(ww::privilege::run([&] { return ::fchmod(fd, mode); }));
+  return normalized(ww::privilege::run_owned_fd(fd, [&] { return ::fchmod(fd, mode); }));
 #endif
 }
 int sync_file(void *, int fd) {
@@ -92,21 +92,21 @@ int close_file(void *, int fd) {
 }
 int replace_file(void *, const char *from, const char *to) {
 #ifdef __PROSPERO__
-  return normalized(ww::privilege::run([&] { return sceKernelRename(from, to); }));
+  return normalized(ww::privilege::run_path(to, [&] { return sceKernelRename(from, to); }));
 #elif defined(_WIN32)
   return MoveFileExA(from, to,
                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
              ? 0
              : -EIO;
 #else
-  return normalized(ww::privilege::run([&] { return std::rename(from, to); }));
+  return normalized(ww::privilege::run_path(to, [&] { return std::rename(from, to); }));
 #endif
 }
 int remove_file(void *, const char *path) {
 #ifdef __PROSPERO__
-  return normalized(ww::privilege::run([&] { return sceKernelUnlink(path); }));
+  return normalized(ww::privilege::run_path(path, [&] { return sceKernelUnlink(path); }));
 #else
-  return normalized(ww::privilege::run([&] { return std::remove(path); }));
+  return normalized(ww::privilege::run_path(path, [&] { return std::remove(path); }));
 #endif
 }
 const DocumentIo real_io{nullptr,   create_file, write_file,   set_permissions,
@@ -120,7 +120,7 @@ bool matches(const char *path, const char *body, size_t length, bool bom,
              int &error, unsigned *permissions = nullptr,
              bool *readonly = nullptr) {
   FILE *file = nullptr;
-  ww::privilege::run([&] { file = std::fopen(path, "rb"); return file ? 0 : -1; });
+  ww::privilege::run_path(path, [&] { file = std::fopen(path, "rb"); return file ? 0 : -1; });
   if (!file) {
     error = directory::error_or_io(errno);
     return false;
@@ -247,7 +247,7 @@ bool TextDocument::load(const char *name, bool discard) {
   char name_copy[1024];
   std::snprintf(name_copy, sizeof(name_copy), "%s", name);
   FILE *file = nullptr;
-  ww::privilege::run([&] { file = std::fopen(name_copy, "rb"); return file ? 0 : -1; });
+  ww::privilege::run_path(name_copy, [&] { file = std::fopen(name_copy, "rb"); return file ? 0 : -1; });
   if (!file)
     return fail(DocumentResult::open, directory::error_or_io(errno));
   const size_t count = std::fread(loaded, 1, sizeof(loaded), file);
@@ -994,7 +994,7 @@ namespace ww {
 namespace {
 bool workbook_read(const char *path, std::string &bytes, TextDocument &state) {
   FILE *f = nullptr;
-  ww::privilege::run([&] {
+  ww::privilege::run_path(path, [&] {
     f = std::fopen(path, "rb");
     return f ? 0 : -1;
   });

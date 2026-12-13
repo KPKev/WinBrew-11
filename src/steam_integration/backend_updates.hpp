@@ -9,6 +9,7 @@
 
 namespace ww::steam_integration {
 inline constexpr const char* BackendManifestAsset = "vapor-backend-update.json";
+inline constexpr const char* PortableManifestAsset = "vapor-portable-update.json";
 inline constexpr unsigned BackendFrontendAbi = 1;
 // A stock Playden archive is not a Vapor update. The additional contract names
 // the complete app/runtime integration qualified by the Vapor publisher.
@@ -17,6 +18,7 @@ std::optional<playden::update::Version> InstalledVaporVersion(const std::string&
 class BackendUpdates : public BackendUpdateProvider, public std::enable_shared_from_this<BackendUpdates> {
  public:
   BackendUpdates(playden::update::UpdateConfig config, std::string installed_backend);
+  BackendUpdates(playden::update::Fetch release_fetch, std::string installed_backend);
   ~BackendUpdates();
   void Start();
   bool Check();
@@ -32,5 +34,6 @@ class BackendUpdates : public BackendUpdateProvider, public std::enable_shared_f
   std::thread checker_;
   std::atomic<bool> cancel_{false}, checking_{false};
   std::string release_url_;
+  std::string manifest_asset_ = BackendManifestAsset;
 };
 }

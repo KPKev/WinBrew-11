@@ -29,7 +29,7 @@ int main() {
   {
     auto paths = PrepareNativePaths(root, anchor); assert(paths);
     auto lease = playden::platform::ManagedFileLock::Acquire(paths->games, "wine11-install.lock", playden::platform::LockMode::kPublisher); assert(lease);
-    const auto game = paths->games.path() / "365670"; assert(mkdir(game.c_str(), 0700) == 0);
+    const auto game = paths->games.path() / "365670"; assert(mkdir(game.c_str(), 0755) == 0);
     std::ofstream(game / "keep") << "content";
     struct stat st{}; assert(paths->games.InspectChild("365670", &st));
     UninstallTarget t{365670, "11111111-2222-4333-8444-555555555555", static_cast<std::uint64_t>(st.st_dev), static_cast<std::uint64_t>(st.st_ino)};
@@ -48,6 +48,28 @@ int main() {
     assert(mkdir(game.c_str(), 0700) == 0);
     assert(InspectQuarantine(paths->games, *lease, t) == QuarantineState::blocked);
     assert(std::filesystem::exists(game));
+    assert(RemoveQuarantined(paths->games, *lease, t) == QuarantineState::blocked);
+    assert(std::filesystem::remove(game));
+    const auto retired = paths->games.path() / ".vapor-retired" / t.operation;
+    const auto unrelated = std::filesystem::path(root) / "unrelated";
+    std::ofstream(unrelated) << "preserve";
+    std::filesystem::create_symlink(unrelated, retired / "do-not-follow");
+    assert(RemoveQuarantined(paths->games, *lease, wrong) == QuarantineState::blocked);
+    assert(std::filesystem::exists(retired / "keep"));
+    assert(RemoveQuarantined(paths->games, *lease, t) == QuarantineState::removed);
+    assert(InspectQuarantine(paths->games, *lease, t) == QuarantineState::removed);
+    assert(RemoveQuarantined(paths->games, *lease, t) == QuarantineState::removed);
+    assert(!std::filesystem::exists(retired) && std::filesystem::is_regular_file(unrelated));
+    auto cloud = paths->state.OpenChild("cloud-saves", playden::platform::DirectoryPolicy::kPrivate, true);
+    assert(cloud);
+    assert(mkdir((cloud->path() / "365670").c_str(), 0700) == 0);
+    assert(mkdir((cloud->path() / "440").c_str(), 0700) == 0);
+    std::ofstream(cloud->path() / "365670/fixture.sav") << "local save";
+    std::ofstream(cloud->path() / "440/fixture.sav") << "unrelated save";
+    assert(RemoveLocalCloudCache(paths->state, paths->state_lease, 365670));
+    assert(RemoveLocalCloudCache(paths->state, paths->state_lease, 365670));
+    assert(!std::filesystem::exists(cloud->path() / "365670"));
+    assert(std::filesystem::is_regular_file(cloud->path() / "440/fixture.sav"));
   }
   close(anchor); std::filesystem::remove_all(root);
 }

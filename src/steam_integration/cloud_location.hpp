@@ -28,6 +28,10 @@ inline std::optional<playden::steam::CloudLocation> CloudLocationFor(
   if (!game.is_absolute() || game != game.lexically_normal() ||
       !prefix.is_absolute() || prefix != prefix.lexically_normal()) return std::nullopt;
   return steam::CloudLocation{GameId::Steam(app), game.string(),
-                              (saves / ToKey(GameId::Steam(app))).string(), prefix.string(), false};
+                              (saves / ToKey(GameId::Steam(app))).string(), prefix.string(),
+                              // 0.13 syncs a Steam Online game's storage inside Valve's client too: give it the
+                              // client's userdata folder (empty for other games); the service fills the account's
+                              // own folder (steam_user_root) from the session it syncs with.
+                              snapshot.steam_client_folder, {}, false};
 }
 }

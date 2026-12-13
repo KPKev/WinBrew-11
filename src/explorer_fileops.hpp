@@ -216,5 +216,10 @@ bool ensure_folder(const char *);
 bool list_folders(const char *, std::vector<std::string> &, size_t limit=128);
 bool rename_item(const char *, const Info &, const char *, int &error);
 bool personal_files_snapshot(const char *, std::vector<TreeTransfer::Entry> &);
-bool prepare_user_profile(const char *legacy, const char *console, const char *target, std::string &error);
+enum class ProfileLayout { fixed, portable };
+inline constexpr char kPortableProfilePath[] = "userdata/app-state/Users/Default";
+bool prepare_portable_user_profile(const char* legacy_private, const char* legacy_fixed,
+                                   const char* install_root, std::string& error);
+bool prepare_user_profile(const char *legacy, const char *console, const char *target, std::string &error,
+                          ProfileLayout layout = ProfileLayout::fixed);
 } // namespace ww::fileops

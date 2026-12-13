@@ -8,4 +8,5 @@ namespace ww::steam_integration {
 // input rather than silently discarding a title. This is a pure operation;
 // callers still need coordinated, verified filesystem publication.
 std::optional<std::string> MergeTitleLists(std::string_view existing, std::string_view requested);
+std::optional<std::string> RemoveTitleListEntry(std::string_view existing, std::string_view title);
 }

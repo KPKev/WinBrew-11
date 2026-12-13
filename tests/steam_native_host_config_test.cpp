@@ -51,6 +51,7 @@ int main() {
   inputs.fetch_redist = [](const std::string&, std::uint64_t, std::uint64_t, const std::atomic<bool>&, std::string*) -> std::optional<std::string> { return "data"; };
   auto config = ww::steam_integration::BuildNativeHostConfig(inputs); assert(config);
   assert(!config->unregister_title);
+  assert(config->host_namespace_prefix.empty() && config->homebrew_root == "/data/homebrew");
   assert(config->boundary == state_path && config->state_root == state_path / "runtime-state");
   assert(config->runtime_dir == "/app0/runtime" && config->launch_title && config->registry_transport);
   std::atomic<bool> cancel{false}; std::string fetch_error;
@@ -79,6 +80,40 @@ int main() {
   assert(!config->unregister_title("FAKE78008", "nonce").sent && removals == 1);
   assert(!config->launch_title("FAKE78099", {}).ok);
   assert(titles.value == "FAKE78003\nFAKE78099\n");
+  const auto moved = std::filesystem::path(path) / "moved";
+  assert(std::filesystem::create_directory(moved));
+  std::filesystem::rename(state_path, moved / "wine11-steam");
+  auto moved_state = ManagedDirectory::Open(moved / "wine11-steam", DirectoryPolicy::kPrivate);
+  assert(moved_state);
+  auto moved_lease = ManagedFileLock::Acquire(*moved_state, "wine11-state.lock", LockMode::kPublisher);
+  assert(moved_lease);
+  ww::steam_integration::NativeHostInputs portable{*moved_state, *moved_lease, "/app0/runtime", titles,
+      inputs.registry, inputs.admit_kit, inputs.launch_title};
+  portable.portable_storage = true;
+  assert(!ww::steam_integration::BuildNativeHostConfig(portable));
+  auto data = moved_state->OpenChild("data", DirectoryPolicy::kPrivate, true);
+  auto wine = data->OpenChild("wine11", DirectoryPolicy::kPrivate, true);
+  auto games = wine->OpenChild("wine11-games", DirectoryPolicy::kPrivate, true);
+  assert(games);
+  const auto relocated = ww::steam_integration::BuildNativeHostConfig(portable);
+  assert(relocated && relocated->host_namespace_prefix == moved_state->path());
+  assert(relocated->package_paths.host_data_root == data->path());
+  assert(relocated->session_data_root == data->path());
+  assert(relocated->homebrew_root == data->path() / "homebrew");
+  assert(std::filesystem::is_directory(relocated->homebrew_root));
+#if defined(PLAYDEN_RUNTIME_PORTABLE_NAMESPACE)
+  assert(!config->remove_title_enrollment && relocated->remove_title_enrollment);
+  permit_root = false;
+  assert(!relocated->remove_title_enrollment("FAKE78099", &error));
+  assert(titles.value == "FAKE78003\nFAKE78099\n");
+  permit_root = true;
+  assert(relocated->remove_title_enrollment("FAKE78099", &error));
+  assert(titles.value == "FAKE78003\n");
+  assert(relocated->remove_title_enrollment("FAKE78099", &error));
+  std::filesystem::rename(moved_state->path() / "wine11-state.lock", moved_state->path() / "saved.lock");
+  assert(!relocated->remove_title_enrollment("FAKE78003", &error));
+  assert(titles.value == "FAKE78003\n");
+#endif
   std::filesystem::remove_all(path);
   std::puts("PASS: game host configuration uses the leased Wine 11 state and preserves existing titles");
 }

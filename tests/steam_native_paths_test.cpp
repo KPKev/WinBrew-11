@@ -63,6 +63,36 @@ int main() {
     assert(!ww::steam_integration::PrepareNativePaths(path, anchor, global_anchor, data.c_str()));
     assert(close(global_anchor) == 0);
   }
+  const auto bundle = root / "PPSA77382";
+  const auto private_state = std::filesystem::path("userdata/app-state");
+  std::filesystem::create_directories(bundle / private_state);
+  int portable_anchor = open((bundle / private_state).c_str(), O_RDONLY | O_DIRECTORY);
+  assert(portable_anchor >= 0);
+  {
+    auto portable = ww::steam_integration::PrepareNativePaths((bundle / private_state).c_str(), portable_anchor);
+    assert(portable && portable->state.path() == bundle / private_state / "wine11-steam");
+    const auto session = portable->state.path() / "session.v1";
+    int saved = open(session.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+    assert(saved >= 0 && write(saved, "x", 1) == 1 && close(saved) == 0);
+  }
+  const auto moved = root / "moved";
+  std::filesystem::rename(bundle, moved);
+  {
+    assert(!ww::steam_integration::PrepareNativePaths((bundle / private_state).c_str(), portable_anchor));
+    auto portable = ww::steam_integration::PrepareNativePaths((moved / private_state).c_str(), portable_anchor);
+    assert(portable && ww::steam_integration::HasSavedSteamSession(*portable) == true);
+    assert(portable->state.path() == moved / private_state / "wine11-steam");
+  }
+  {
+    const auto state = moved / private_state;
+    const auto data = state / "wine11-steam/data";
+    std::filesystem::create_symlink(root, data);
+    assert(!ww::steam_integration::PrepareNativePaths(state.c_str(), portable_anchor, ww::steam_integration::kPortableStorage));
+    auto account = ww::steam_integration::PrepareNativeAccountPaths(state.c_str(), portable_anchor);
+    assert(account && ww::steam_integration::HasSavedSteamSession(*account) == true);
+    assert(!std::filesystem::exists(root / "wine11/wine11-games"));
+  }
+  assert(close(portable_anchor) == 0);
   assert(close(anchor) == 0);
   std::filesystem::remove_all(root);
   std::puts("PASS: native Steam paths are anchored, private and protected by an exclusive state lease");

@@ -1,16 +1,21 @@
 """Verify the pinned Playden PS5 Steam TLS inputs before they are used in Wine 11."""
 from pathlib import Path
+import argparse
 import hashlib
 import json
 import sys
 
 root = Path(__file__).resolve().parents[1]
-source = root / 'vendor/playden-source'
-lock = json.loads((source / 'dependencies.lock.json').read_text())['steam_network_probe']
-prefix = source / 'scripts/network-deps/.deps/ps5'
-if sys.argv[1:] not in ([], ['--headers-only']):
-    sys.exit('Usage: verify-steam-network.py [--headers-only]')
-headers_only = bool(sys.argv[1:])
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--source', type=Path, default=root / 'vendor/playden-source',
+                    help='Playden tree containing dependencies.lock.json')
+parser.add_argument('--prefix', type=Path,
+                    help='Built dependency prefix (defaults to the PS5 prefix in the source tree)')
+parser.add_argument('--headers-only', action='store_true')
+args = parser.parse_args()
+lock = json.loads((args.source / 'dependencies.lock.json').read_text())['steam_network_probe']
+prefix = args.prefix or args.source / 'scripts/network-deps/.deps/ps5'
+headers_only = args.headers_only
 expected = {} if headers_only else {prefix / 'lib' / name: digest for name, digest in lock['ps5_archives'].items()}
 expected[prefix / 'cacert.pem'] = lock['ca_bundle']['sha256']
 expected[prefix / 'include/mbedtls/mbedtls_config.h'] = lock['mbedtls']['config_sha256']

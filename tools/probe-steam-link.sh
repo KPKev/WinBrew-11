@@ -120,7 +120,7 @@ fi
 if [[ "${WINE11_PROBE_CLOUD:-0}" == 1 ]]; then flags+=(-DWINE11_PROBE_CLOUD=1); fi
 if [[ "${WINE11_PROBE_DOWNLOADS:-0}" == 1 ]]; then
   flags+=(-DWINE11_PROBE_DOWNLOADS=1 -DWINE11_PROBE_NATIVE_STARTUP=1)
-  sources+=(src/steam_integration/native_paths.cpp src/steam_integration/native_session.cpp)
+  sources+=(src/steam_integration/native_paths.cpp src/steam_integration/native_session.cpp src/steam_integration/portable_state_migration.cpp src/steam_integration/portable_game_migration.cpp)
   sources+=(vendor/playden-source/src/steam/backend/steam_install_runner.cpp
             vendor/playden-source/src/steam/backend/depot_installer.cpp
             vendor/playden-source/src/steam/backend/cdn_client.cpp

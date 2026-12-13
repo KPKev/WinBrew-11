@@ -49,6 +49,31 @@ int sceKernelGetdents(int, char *, int);
 #endif
 namespace ww::fileops {
 namespace {
+bool profile_marker(const std::string& path, const std::string& value, bool write);
+bool profile_chain(const std::string& path, bool create);
+
+std::string PortableRecoveryProfile(std::string_view store) {
+  constexpr std::string_view suffix = "/Desktop/.winbrew-trash";
+  if (!store.ends_with(suffix)) return {};
+  const std::string profile(store.substr(0, store.size() - suffix.size()));
+  const auto portable = std::string("/") + kPortableProfilePath;
+  if (profile.empty() || profile.front() != '/' || !profile.ends_with(portable) ||
+      !profile_chain(profile, false) || !profile_marker(profile + "/.winbrew-profile-v2",
+                      std::string("WINBREW_USER_PROFILE_V2\n") + kPortableProfilePath + "\n", false)) return {};
+  return profile;
+}
+
+bool SafeRelativeOrigin(std::string_view path) {
+  if (path.empty() || path.back() == '/' || path.find_first_of("\\\r\n") != std::string_view::npos) return false;
+  while (!path.empty()) {
+    const auto slash = path.find('/');
+    const auto part = path.substr(0, slash);
+    if (part.empty() || part == "." || part == ".." || part == ".winbrew-trash") return false;
+    if (slash == std::string_view::npos) return true;
+    path.remove_prefix(slash + 1);
+  }
+  return false;
+}
 #ifdef __PROSPERO__
 // Resolve the SDK-linked syscall entry and verify it with a harmless getpid.
 // All operations below remain restricted to checked, held directory handles.
@@ -118,9 +143,9 @@ int open_file(void *, const char *path, bool create) {
   const int flags =
       O_NOFOLLOW | O_NONBLOCK | (create ? O_RDWR | O_CREAT | O_EXCL : O_RDONLY);
 #ifdef __PROSPERO__
-  return error_code(ww::privilege::run([&] { return sceKernelOpen(path, flags, 0600); }));
+  return error_code(ww::privilege::run_path(path, [&] { return sceKernelOpen(path, flags, 0600); }));
 #else
-  return error_code(ww::privilege::run([&] { return ::open(path, flags, 0600); }));
+  return error_code(ww::privilege::run_path(path, [&] { return ::open(path, flags, 0600); }));
 #endif
 #endif
 }
@@ -201,13 +226,13 @@ int metadata(void *, int fd, Info &out) {
 }
 int permissions(void *, int fd, unsigned mode) {
 #ifdef __PROSPERO__
-  return error_code(ww::privilege::run([&] { return sceKernelFchmod(fd, mode); }));
+  return error_code(ww::privilege::run_owned_fd(fd, [&] { return sceKernelFchmod(fd, mode); }));
 #elif defined(_WIN32)
   (void)fd;
   (void)mode;
   return 0;
 #else
-  return error_code(ww::privilege::run([&] { return ::fchmod(fd, mode); }));
+  return error_code(ww::privilege::run_owned_fd(fd, [&] { return ::fchmod(fd, mode); }));
 #endif
 }
 int sync_file(void *, int fd) {
@@ -525,7 +550,7 @@ int make_directory(const char *path) {
   if (CreateDirectoryA(path, nullptr)) return 0;
   return GetLastError() == ERROR_ALREADY_EXISTS ? -EEXIST : -EACCES;
 #else
-  const int result=ww::privilege::run([&] { return ::mkdir(path, 0700); });
+  const int result=ww::privilege::run_path(path, [&] { return ::mkdir(path, 0700); });
   return result<0 ? -directory::error_or_io(errno) : 0;
 #endif
 }
@@ -548,7 +573,7 @@ bool children(const char *path, std::vector<std::string> &names, size_t limit=40
   if (ok && GetLastError()!=ERROR_NO_MORE_FILES) ok=false;
   FindClose(h); return ok || stopped;
 #elif defined(__PROSPERO__)
-  const int fd = error_code(ww::privilege::run([&] {
+  const int fd = error_code(ww::privilege::run_path(path, [&] {
     return sceKernelOpen(path,O_RDONLY|O_DIRECTORY|O_NOFOLLOW,0);
   }));
   if(fd<0)return false;
@@ -570,7 +595,9 @@ bool children(const char *path, std::vector<std::string> &names, size_t limit=40
   if(close_file(nullptr,fd)<0)return false;
   return ok || stopped;
 #else
-  DIR *d=opendir(path); if(!d)return false; bool ok=true;
+  DIR *d=nullptr;
+  if (privilege::run_path(path,[&]{d=opendir(path);return d?0:-1;}) != 0) return false;
+  bool ok=true;
   while(true){errno=0;auto *entry=readdir(d);if(!entry){if(errno)ok=false;break;}if(!add(entry->d_name,entry->d_type==DT_DIR || entry->d_type==DT_UNKNOWN || entry->d_type==DT_LNK)){ok=false;break;}}
   if(closedir(d)!=0)return false;
   return ok || stopped;
@@ -654,7 +681,7 @@ void RecoveryWalker::step(size_t budget) {
       // Only directories can contain an old store. Inspect the directory
       // entry without opening regular, private or special files.
       struct stat entry{};
-      if(ww::privilege::run([&]{return ::lstat(path.c_str(),&entry);})!=0){if(errno==EACCES || errno==EPERM || errno==ENOENT){incomplete=true;continue;}failure();return;}
+      if(ww::privilege::run_path(path,[&]{return ::lstat(path.c_str(),&entry);})!=0){if(errno==EACCES || errno==EPERM || errno==ENOENT){incomplete=true;continue;}failure();return;}
       if(!S_ISDIR(entry.st_mode)){if(name==".winbrew-trash"){failure();return;}continue;}
 #endif
       Info info{};const int code=inspect(path.c_str(),info);
@@ -696,23 +723,27 @@ bool trash(const char *path, const Info &expected, char *recovery, size_t capaci
 #ifdef _WIN32
       RemoveDirectoryA(box.c_str());
 #else
-      ww::privilege::run([&]{return ::rmdir(box.c_str());});
+      ww::privilege::run_path(box,[&]{return ::rmdir(box.c_str());});
 #endif
     };
     // Record the source before moving it, so a new item can later be restored
     // without guessing. The marker lives inside the unique private container.
     const std::string marker=box+(source.substr(slash+1)==".winbrew-original-location"?"/.winbrew-original-location-1":"/.winbrew-original-location");
-    const std::string record="WINBREW-ORIGIN-1\n"+source;
+    const auto profile = PortableRecoveryProfile(base);
+    const auto relative = !profile.empty() && std::string_view(source).starts_with(profile + "/")
+        ? std::string_view(source).substr(profile.size() + 1) : std::string_view{};
+    const std::string record = SafeRelativeOrigin(relative) ? "WINBREW-ORIGIN-2\n" + std::string(relative)
+                                                           : "WINBREW-ORIGIN-1\n" + source;
     const int marker_fd=open_file(nullptr,marker.c_str(),true);
     if(marker_fd<0){remove_empty();return false;}
     size_t written=0;bool saved=true;
     while(written<record.size()){const auto n=write_file(nullptr,marker_fd,record.data()+written,record.size()-written);if(n<=0){saved=false;break;}written+=size_t(n);}
     if(saved && sync_file(nullptr,marker_fd)<0)saved=false;
     if(close_file(nullptr,marker_fd)<0)saved=false;
-    auto remove_marker=[&]{ww::privilege::run([&]{return std::remove(marker.c_str());});};
+    auto remove_marker=[&]{ww::privilege::run_path(marker,[&]{return std::remove(marker.c_str());});};
     if(!saved){remove_marker();remove_empty();return false;}
     if(inspect(source.c_str(),actual)<0 || !unchanged(expected,actual)){remove_marker();remove_empty();return false;}
-    if(ww::privilege::run([&]{return std::rename(source.c_str(),target.c_str());})!=0){remove_marker();remove_empty();return false;}
+    if(ww::privilege::run_path(source,[&]{return std::rename(source.c_str(),target.c_str());})!=0){remove_marker();remove_empty();return false;}
     Info moved{};if(inspect(target.c_str(),moved)<0 || !identity(expected,moved))return false;
     std::snprintf(recovery,capacity,"%s",target.c_str());return true;
   }
@@ -824,11 +855,19 @@ bool recovery_original_path(const char *container,const char *item,std::string &
   Info info{};bool ok=metadata(nullptr,fd,info)>=0 && info.regular && info.size>17 && info.size<1042;
   std::string data;if(ok){data.resize(size_t(info.size));size_t n=0;while(n<data.size()){const auto got=read_file(nullptr,fd,&data[n],data.size()-n);if(got<=0){ok=false;break;}n+=size_t(got);}}
   if(close_file(nullptr,fd)<0)ok=false;
-  constexpr const char *header="WINBREW-ORIGIN-1\n";
-  if(!ok || data.compare(0,17,header)!=0 || data.find('\0')!=std::string::npos)return false;
-  const auto path=data.substr(17);const auto slash=path.find_last_of('/');
-  if(path.empty() || path[0]!='/' || slash==std::string::npos || path.substr(slash+1)!=item)return false;
-  original=path;return true;
+  if (!ok || data.find('\0') != std::string::npos) return false;
+  auto path = data.substr(17);
+  if (data.starts_with("WINBREW-ORIGIN-2\n")) {
+    const std::string_view wrapper(container);
+    const auto end = wrapper.rfind('/');
+    const auto profile = end == std::string_view::npos ? std::string{} : PortableRecoveryProfile(wrapper.substr(0, end));
+    if (profile.empty() || !SafeRelativeOrigin(path)) return false;
+    path = profile + "/" + path;
+  } else if (!data.starts_with("WINBREW-ORIGIN-1\n")) return false;
+  const auto slash = path.find_last_of('/');
+  if (path.empty() || path[0] != '/' || slash == std::string::npos || path.substr(slash + 1) != item) return false;
+  original = std::move(path);
+  return true;
 }
 bool recovery_container_item(const char *path, std::string &name, Info &item) {
   if(!path || !*path)return false;
@@ -1015,7 +1054,7 @@ int anchored_directory(const char *path, int anchor=-1) {
     if(fd<0){const int saved=errno;Info probe{};const int direct=inspect(first,probe);std::snprintf(recycle_anchor_failure,sizeof(recycle_anchor_failure),"open %.10s d%d",first,direct);errno=saved;}
     at=*end?end+1:end;
   } else {
-    fd=ww::privilege::run([&]{return anchor<0?::open(".",O_RDONLY|O_DIRECTORY|O_NOFOLLOW): recycle_openat(anchor,".",O_RDONLY|O_DIRECTORY|O_NOFOLLOW);});
+    fd=ww::privilege::run_owned_fd(anchor,[&]{return anchor<0?::open(".",O_RDONLY|O_DIRECTORY|O_NOFOLLOW): recycle_openat(anchor,".",O_RDONLY|O_DIRECTORY|O_NOFOLLOW);});
   }
   if(fd<0)return -directory::error_or_io(errno);
   while(*at) {
@@ -1023,7 +1062,10 @@ int anchored_directory(const char *path, int anchor=-1) {
     const size_t length=size_t(end-at);if(!length){at=end+1;continue;}
     if(length>=1024 || (length==1 && at[0]=='.') || (length==2 && at[0]=='.' && at[1]=='.')){std::snprintf(recycle_anchor_failure,sizeof(recycle_anchor_failure),"component syntax");close_file(nullptr,fd);return -EINVAL;}
     char part[1024];std::memcpy(part,at,length);part[length]=0;at=*end?end+1:end;
-    int next=ww::privilege::run([&]{return recycle_openat(fd,part,O_RDONLY|O_DIRECTORY|O_NOFOLLOW);});
+    auto open_part = [&]{return recycle_openat(fd,part,O_RDONLY|O_DIRECTORY|O_NOFOLLOW);};
+    const int next = anchor < 0 && *path == '/'
+        ? privilege::run_path(std::string_view(path, end - path), open_part)
+        : privilege::run_owned_fd(fd, open_part);
     int error=errno;close_file(nullptr,fd);
     if(next<0){int direct=-999;if(anchor<0 && *path=='/'){Info probe{};const std::string full(path,size_t(end-path));direct=inspect(full.c_str(),probe);}std::snprintf(recycle_anchor_failure,sizeof(recycle_anchor_failure),"at %.9s d%d",part,direct);return -directory::error_or_io(error);}
     fd=next;
@@ -1049,7 +1091,7 @@ bool remove_empty_legacy_wrapper(const char *store,const char *source) {
 #else
     int fd=anchored_directory(parent);if(fd<0)return false;Info held{},named{};
     bool ok=metadata(nullptr,fd,held)>=0 && inspect(parent.c_str(),named)>=0 && identity(held,named);int result=-1,error=0;
-    if(ok){result=ww::privilege::run([&]{return recycle_unlinkat(fd,name.c_str(),AT_REMOVEDIR);});error=errno;if(result==0)ww::privilege::run([&]{return ::fsync(fd);});}
+    if(ok){result=ww::privilege::run_owned_fd(fd,[&]{return recycle_unlinkat(fd,name.c_str(),AT_REMOVEDIR);});error=errno;if(result==0)ww::privilege::run_owned_fd(fd,[&]{return ::fsync(fd);});}
     close_file(nullptr,fd);if(!ok)return false;if(result!=0){if(error==ENOTEMPTY)return true;if(error!=ENOENT)return false;}
 #endif
     at=split;
@@ -1061,7 +1103,7 @@ bool remove_empty_nested_store(const char *store){
   const auto nested=root+"/.winbrew-trash";if(RemoveDirectoryA(nested.c_str()))return true;return GetLastError()==ERROR_FILE_NOT_FOUND;
 #else
   int fd=anchored_directory(root);if(fd<0)return false;Info held{},named{};bool ok=metadata(nullptr,fd,held)>=0 && inspect(root.c_str(),named)>=0 && identity(held,named);int result=-1,error=0;
-  if(ok){result=ww::privilege::run([&]{return recycle_unlinkat(fd,".winbrew-trash",AT_REMOVEDIR);});error=errno;if(result==0)ww::privilege::run([&]{return ::fsync(fd);});}close_file(nullptr,fd);return ok && (result==0 || error==ENOENT);
+  if(ok){result=ww::privilege::run_owned_fd(fd,[&]{return recycle_unlinkat(fd,".winbrew-trash",AT_REMOVEDIR);});error=errno;if(result==0)ww::privilege::run_owned_fd(fd,[&]{return ::fsync(fd);});}close_file(nullptr,fd);return ok && (result==0 || error==ENOENT);
 #endif
 }
 void CrossVolumeRecycle::close() {
@@ -1103,8 +1145,10 @@ bool CrossVolumeRecycle::begin_nested_recovery(const Clipboard &clip,const char 
 }
 bool CrossVolumeRecycle::begin_restore(const Clipboard &clip,const char *destination,const char *store,const char *profile) {
 #if defined(__PROSPERO__) && !defined(RECYCLE_HELPER_PROCESS)
-  (void)store; (void)profile; return remote_transfer_begin(*this,clip,destination,true,false);
-#else
+  if (!store || !profile || !destination || !privilege::uses_app_user(destination) ||
+      !privilege::uses_app_user(clip.path) || PortableRecoveryProfile(store) != profile)
+    return remote_transfer_begin(*this,clip,destination,true,false);
+#endif
   if(busy())return false;
   if(!clip.ready || !destination || !store || !profile)return fail(EINVAL);
   const std::string source(clip.path),bin(store),dest(destination),root(profile);
@@ -1112,7 +1156,6 @@ bool CrossVolumeRecycle::begin_restore(const Clipboard &clip,const char *destina
   if(root.empty() || root=="/" || root=="." || bin.size()<15 || bin.compare(bin.size()-15,15,"/.winbrew-trash")!=0 ||
      !inside(bin,root) || source.compare(0,bin.size()+1,bin+"/")!=0 || !inside(dest,root) || inside(dest,bin))return fail(EINVAL);
   restoring=true;return begin_checked(clip,destination);
-#endif
 }
 bool CrossVolumeRecycle::begin_checked(const Clipboard &clip,const char *store) {
   close();state=State::idle;removing=false;remaining=removed=0;error=0;parent.clear();leaf.clear();store_path.clear();
@@ -1159,8 +1202,8 @@ static void cleanup_empty_destination(CrossVolumeRecycle &self) {
 #ifdef _WIN32
       Info item{};if(inspect(path.c_str(),item)>=0 && identity(item,self.transfer.outputs[0].info))RemoveDirectoryA(path.c_str());
 #else
-      int fd=ww::privilege::run([&]{return recycle_openat(self.store_fd,name.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW);});
-      Info item{};if(fd>=0 && metadata(nullptr,fd,item)>=0 && identity(item,self.transfer.outputs[0].info))ww::privilege::run([&]{return recycle_unlinkat(self.store_fd,name.c_str(),AT_REMOVEDIR);});
+      int fd=ww::privilege::run_owned_fd(self.store_fd,[&]{return recycle_openat(self.store_fd,name.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW);});
+      Info item{};if(fd>=0 && metadata(nullptr,fd,item)>=0 && identity(item,self.transfer.outputs[0].info))ww::privilege::run_owned_fd(self.store_fd,[&]{return recycle_unlinkat(self.store_fd,name.c_str(),AT_REMOVEDIR);});
       if(fd>=0)close_file(nullptr,fd);
 #endif
     }
@@ -1168,15 +1211,14 @@ static void cleanup_empty_destination(CrossVolumeRecycle &self) {
 }
 void CrossVolumeRecycle::cancel() {
 #if defined(__PROSPERO__) && !defined(RECYCLE_HELPER_PROCESS)
-  remote_transfer_cancel(*this); return;
-#else
-  cleanup_empty_destination(*this);if(transfer.busy())transfer.cancel();state=State::cancelled;close();
+  if (store_fd < 0) { remote_transfer_cancel(*this); return; }
 #endif
+  cleanup_empty_destination(*this);if(transfer.busy())transfer.cancel();state=State::cancelled;close();
 }
 void CrossVolumeRecycle::step() {
 #if defined(__PROSPERO__) && !defined(RECYCLE_HELPER_PROCESS)
-  remote_transfer_step(*this); return;
-#else
+  if (store_fd < 0) { if (busy()) remote_transfer_step(*this); return; }
+#endif
   if(!busy())return;
   Info named_store{},held_store{};
   if(inspect(store_path.c_str(),named_store)<0 || metadata(nullptr,store_fd,held_store)<0 ||
@@ -1196,16 +1238,16 @@ void CrossVolumeRecycle::step() {
     // destination directory entries too, before removing any source data.
     for(auto it=transfer.outputs.rbegin();it!=transfer.outputs.rend();++it)if(it->info.directory){
       int fd=anchored_directory(it->relative);if(fd<0){fail(EACCES);return;}
-      const int result=ww::privilege::run([&]{return ::fsync(fd);});close_file(nullptr,fd);
+      const int result=ww::privilege::run_owned_fd(fd,[&]{return ::fsync(fd);});close_file(nullptr,fd);
       if(result!=0){fail(EIO);return;}
     }
-    if(ww::privilege::run([&]{return ::fsync(store_fd);})!=0){fail(EIO);return;}
+    if(ww::privilege::run_owned_fd(store_fd,[&]{return ::fsync(store_fd);})!=0){fail(EIO);return;}
     // If the bin itself was just created, persist its entry in the parent too.
     const auto parent_at=store_path.find_last_of('/');
     std::string bin_parent=restoring?(parent_at==std::string::npos?std::string():store_path.substr(0,parent_at)):store_path.substr(0,store_path.size()-15);
     if(bin_parent.empty())bin_parent="/";
     int bin_parent_fd=anchored_directory(bin_parent);if(bin_parent_fd<0){fail(EACCES);return;}
-    const int synced=ww::privilege::run([&]{return ::fsync(bin_parent_fd);});close_file(nullptr,bin_parent_fd);
+    const int synced=ww::privilege::run_owned_fd(bin_parent_fd,[&]{return ::fsync(bin_parent_fd);});close_file(nullptr,bin_parent_fd);
     if(synced!=0){fail(EIO);return;}
 #endif
 #ifdef _WIN32
@@ -1238,24 +1280,22 @@ void CrossVolumeRecycle::step() {
 #else
   const auto slash=relative.find_last_of('/');const auto name=slash==std::string::npos?relative:relative.substr(slash+1);
   const auto directory=slash==std::string::npos?std::string():relative.substr(0,slash);
-  int dir=directory.empty()?ww::privilege::run([&]{return recycle_openat(parent_fd,".",O_RDONLY|O_DIRECTORY|O_NOFOLLOW);}):anchored_directory(directory,parent_fd);
+  int dir=directory.empty()?ww::privilege::run_owned_fd(parent_fd,[&]{return recycle_openat(parent_fd,".",O_RDONLY|O_DIRECTORY|O_NOFOLLOW);}):anchored_directory(directory,parent_fd);
   if(dir<0){fail(EACCES);return;}
-  int target=ww::privilege::run([&]{return recycle_openat(dir,name.c_str(),O_RDONLY|O_NOFOLLOW|O_NONBLOCK|(entry.info.directory?O_DIRECTORY:0));});
+  int target=ww::privilege::run_owned_fd(dir,[&]{return recycle_openat(dir,name.c_str(),O_RDONLY|O_NOFOLLOW|O_NONBLOCK|(entry.info.directory?O_DIRECTORY:0));});
   Info actual{};const bool matches=target>=0 && metadata(nullptr,target,actual)>=0 && (entry.info.directory?identity(entry.info,actual):unchanged(entry.info,actual));
-  bool erased=false;if(matches)erased=ww::privilege::run([&]{return recycle_unlinkat(dir,name.c_str(),entry.info.directory?AT_REMOVEDIR:0);})==0;
-  if(target>=0)close_file(nullptr,target);if(erased)ww::privilege::run([&]{return ::fsync(dir);});close_file(nullptr,dir);
+  bool erased=false;if(matches)erased=ww::privilege::run_owned_fd(dir,[&]{return recycle_unlinkat(dir,name.c_str(),entry.info.directory?AT_REMOVEDIR:0);})==0;
+  if(target>=0)close_file(nullptr,target);if(erased)ww::privilege::run_owned_fd(dir,[&]{return ::fsync(dir);});close_file(nullptr,dir);
   if(!erased){fail(matches?EACCES:EAGAIN);return;}
 #endif
   --remaining;++removed;if(!remaining){state=State::complete;close();}
-#endif
 }
 void Purge::close() {
 #if defined(__PROSPERO__) && !defined(RECYCLE_HELPER_PROCESS)
-  remote_purge_close(*this);return;
-#else
+  remote_purge_close(*this);
+#endif
   if(root_fd>=0)close_file(nullptr,root_fd);
   root_fd=-1;
-#endif
 }
 bool Purge::fail(int code) {
   error=code<0?-code:code;ready=false;state=State::failed;close();entries.clear();return false;
@@ -1300,7 +1340,7 @@ bool recovery_snapshot_tree(char *path,size_t root_length,RecoverySnapshot<Info>
     if(handle==INVALID_HANDLE_VALUE){if(GetLastError()!=ERROR_FILE_NOT_FOUND)return false;}
     else {do{if(!child(data.cFileName)){ok=false;break;}}while(FindNextFileA(handle,&data));if(ok && GetLastError()!=ERROR_NO_MORE_FILES)ok=false;FindClose(handle);}
 #elif defined(__PROSPERO__)
-    const int fd=error_code(ww::privilege::run([&]{return sceKernelOpen(path,O_RDONLY|O_DIRECTORY|O_NOFOLLOW,0);}));
+    const int fd=error_code(ww::privilege::run_path(path,[&]{return sceKernelOpen(path,O_RDONLY|O_DIRECTORY|O_NOFOLLOW,0);}));
     if(fd<0)return false;
     auto *buffer=static_cast<unsigned char *>(std::malloc(64*1024));
     if(!buffer){close_file(nullptr,fd);return false;}
@@ -1312,7 +1352,7 @@ bool recovery_snapshot_tree(char *path,size_t root_length,RecoverySnapshot<Info>
     }
     std::free(buffer);if(close_file(nullptr,fd)<0)ok=false;
 #else
-    DIR *directory=nullptr;ww::privilege::run([&]{directory=opendir(path);return directory?0:-1;});
+    DIR *directory=nullptr;ww::privilege::run_path(path,[&]{directory=opendir(path);return directory?0:-1;});
     if(!directory)return false;
     while(true){errno=0;auto *item=readdir(directory);if(!item){if(errno)ok=false;break;}if(!child(item->d_name)){ok=false;break;}}
     if(closedir(directory)!=0)ok=false;
@@ -1327,8 +1367,9 @@ bool Purge::prepare(const char *path) {
 }
 bool Purge::prepare_target(const char *path,const char *relative) {
 #if defined(__PROSPERO__) && !defined(RECYCLE_HELPER_PROCESS)
-  if(busy())return false;return remote_purge_prepare(*this,path,relative);
-#else
+  if (!path || !privilege::uses_app_user(path) || PortableRecoveryProfile(path).empty())
+    return !busy() && remote_purge_prepare(*this,path,relative);
+#endif
   if(busy())return false;
   close();entries.clear();selected.clear();remaining=removed=0;bytes=0;error=0;ready=false;state=State::idle;
   if(!path || std::strlen(path)>=1024)return fail(EINVAL);
@@ -1360,7 +1401,6 @@ bool Purge::prepare_target(const char *path,const char *relative) {
   ready=remaining>0;
   if(!ready){state=State::complete;close();}
   return true;
-#endif
 }
 bool Purge::prepare_item(const char *store,const char *item) {
   if(!store||!item)return false;
@@ -1373,8 +1413,8 @@ bool Purge::prepare_item(const char *store,const char *item) {
 }
 bool Purge::begin() {
 #if defined(__PROSPERO__) && !defined(RECYCLE_HELPER_PROCESS)
-  return remote_purge_begin(*this);
-#else
+  if (root_fd < 0) return remote_purge_begin(*this);
+#endif
   if(!ready || busy())return false;
   Info held{},named{};
   if(metadata(nullptr,root_fd,held)<0 || inspect(root.c_str(),named)<0 ||
@@ -1392,19 +1432,17 @@ bool Purge::begin() {
   }
   if(metadata(nullptr,root_fd,held)<0 || !unchanged(root_info,held))return fail(EAGAIN);
   ready=false;state=State::copying;return true;
-#endif
 }
 void Purge::cancel(){
 #if defined(__PROSPERO__) && !defined(RECYCLE_HELPER_PROCESS)
-  remote_purge_cancel(*this);entries.clear();
-#else
-  ready=false;state=State::cancelled;close();entries.clear();
+  if (root_fd < 0) { remote_purge_cancel(*this);entries.clear();return; }
 #endif
+  ready=false;state=State::cancelled;close();entries.clear();
 }
 void Purge::step() {
 #if defined(__PROSPERO__) && !defined(RECYCLE_HELPER_PROCESS)
-  if(busy())remote_purge_step(*this);return;
-#else
+  if (root_fd < 0) { if (busy()) remote_purge_step(*this);return; }
+#endif
   if(!busy())return;
   if(!remaining){state=State::complete;close();return;}
   Info named_root{};
@@ -1430,22 +1468,21 @@ void Purge::step() {
 #else
   const char *slash=std::strrchr(entry->path,'/');const char *name=slash?slash+1:entry->path;
   char parent[1024]{};if(slash){const size_t n=size_t(slash-entry->path);if(n>=sizeof(parent)){fail(ENAMETOOLONG);return;}std::memcpy(parent,entry->path,n);parent[n]=0;}
-  int directory_fd=!slash ? ww::privilege::run([&]{return recycle_openat(root_fd,".",O_RDONLY|O_DIRECTORY|O_NOFOLLOW);}) : anchored_directory(parent,root_fd);
+  int directory_fd=!slash ? ww::privilege::run_owned_fd(root_fd,[&]{return recycle_openat(root_fd,".",O_RDONLY|O_DIRECTORY|O_NOFOLLOW);}) : anchored_directory(parent,root_fd);
   if(directory_fd<0){fail(EACCES);return;}
-  int target=ww::privilege::run([&]{return recycle_openat(directory_fd,name,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|(entry->info.directory?O_DIRECTORY:0));});
+  int target=ww::privilege::run_owned_fd(directory_fd,[&]{return recycle_openat(directory_fd,name,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|(entry->info.directory?O_DIRECTORY:0));});
   Info actual{};
   const bool matches=target>=0 && metadata(nullptr,target,actual)>=0 &&
       (entry->info.directory?identity(entry->info,actual):unchanged(entry->info,actual));
   bool erased=false;
-  if(matches)erased=ww::privilege::run([&]{return recycle_unlinkat(directory_fd,name,entry->info.directory?AT_REMOVEDIR:0);})==0;
+  if(matches)erased=ww::privilege::run_owned_fd(directory_fd,[&]{return recycle_unlinkat(directory_fd,name,entry->info.directory?AT_REMOVEDIR:0);})==0;
   if(target>=0)close_file(nullptr,target);
-  if(erased)ww::privilege::run([&]{return ::fsync(directory_fd);});
+  if(erased)ww::privilege::run_owned_fd(directory_fd,[&]{return ::fsync(directory_fd);});
   close_file(nullptr,directory_fd);
   if(!erased){fail(matches?EACCES:EAGAIN);return;}
 #endif
   entries.pop_back();--remaining;++removed;
   if(!remaining){state=State::complete;close();}
-#endif
 }
 
 bool ensure_folder(const char *path) {
@@ -1478,10 +1515,10 @@ bool rename_item(const char *path,const Info &expected,const char *name,int &err
   else {fd=open_file(nullptr,target.c_str(),true);if(fd<0)code=fd;}
   if(code<0){error=-code;return false;}
   if(fd>=0){metadata(nullptr,fd,reserved);close_file(nullptr,fd);}else inspect(target.c_str(),reserved);
-  auto release=[&]{Info actual{};if(inspect(target.c_str(),actual)>=0&&unchanged(reserved,actual))ww::privilege::run([&]{return std::remove(target.c_str());});};
+  auto release=[&]{Info actual{};if(inspect(target.c_str(),actual)>=0&&unchanged(reserved,actual))ww::privilege::run_path(target,[&]{return std::remove(target.c_str());});};
   Info source_now{},parent_now{},target_now{};
   if(!reserved.inode||inspect(path,source_now)<0||!unchanged(expected,source_now)||inspect(parent.c_str(),parent_now)<0||!identity(folder,parent_now)||inspect(target.c_str(),target_now)<0||!unchanged(reserved,target_now)){release();error=EAGAIN;return false;}
-  if(ww::privilege::run([&]{return std::rename(path,target.c_str());})!=0){error=directory::error_or_io(errno);release();return false;}
+  if(ww::privilege::run_path(source,[&]{return std::rename(path,target.c_str());})!=0){error=directory::error_or_io(errno);release();return false;}
 #endif
   Info after{};if(inspect(target.c_str(),after)<0||!identity(expected,after)){error=EAGAIN;return false;}
   error=0;return true;
@@ -1502,7 +1539,7 @@ bool volume_space(const char *path,uint64_t &total,uint64_t &available,const cha
  using Query=int(*)(int,struct statfs*);
  static const Query query=[] {void*symbol=nullptr;if(sceKernelDlsym(0x2001,"_fstatfs",&symbol)!=0)return Query{};return reinterpret_cast<Query>(symbol);}();
  if(!query)return false;
- struct statfs info{};int status=ww::privilege::run([&]{int fd=sceKernelOpen(path,O_RDONLY|O_DIRECTORY,0);if(fd<0)return -1;int result=query(fd,&info);sceKernelClose(fd);return result;});
+ struct statfs info{};int status=ww::privilege::run_path(path,[&]{int fd=sceKernelOpen(path,O_RDONLY|O_DIRECTORY,0);if(fd<0)return -1;int result=query(fd,&info);sceKernelClose(fd);return result;});
  if(status!=0||!info.f_bsize||!info.f_blocks)return false;
  if(required_mount&&(!std::memchr(info.f_mntonname,0,sizeof(info.f_mntonname))||!volume_mount_matches(required_mount,info.f_mntonname)))return false;
  uint64_t block=info.f_bsize,blocks=info.f_blocks,free=info.f_bavail<0?0:uint64_t(info.f_bavail);
@@ -1519,7 +1556,7 @@ bool volume_space(const char *path,uint64_t &total,uint64_t &available,const cha
   return false;
 #endif
  }
- struct statvfs info{};if(ww::privilege::run([&]{return statvfs(path,&info);})!=0||!info.f_blocks)return false;
+ struct statvfs info{};if(ww::privilege::run_path(path,[&]{return statvfs(path,&info);})!=0||!info.f_blocks)return false;
  uint64_t block=info.f_frsize?info.f_frsize:info.f_bsize,blocks=info.f_blocks,free=info.f_bavail;
 #endif
 #ifndef _WIN32
@@ -1533,27 +1570,28 @@ namespace ww::fileops {
 namespace {
 const char *profile_folders[]={"Desktop","Downloads","Documents","Pictures","Music","Videos"};
 bool profile_path(const std::string&path){if(path.empty()||path[0]!='/'||path.size()>=900)return false;size_t at=1;while(at<path.size()){size_t end=path.find('/',at);if(end==std::string::npos)end=path.size();auto part=path.substr(at,end-at);if(part.empty()||part=="."||part=="..")return false;at=end+1;}return path.back()!='/';}
-bool profile_item_valid(const std::string&path){
- // Personal file IO already uses the app's qualified root gate. Keep newly
- // created entries owned by that creator: PS5 UID0 does not bypass UID1-only
- // permissions, so chowning this store to UID1 would break the gated IO path.
- Info info{};return inspect(path.c_str(),info)>=0&&(info.directory||info.regular);
-}
+bool profile_item_valid(const std::string&path){Info info{};return inspect(path.c_str(),info)>=0&&(info.directory||info.regular);}
 bool profile_directory(const std::string&path,bool create){Info info{};int result=inspect(path.c_str(),info);if(result>=0)return info.directory;if(result!=-ENOENT||!create||make_directory(path.c_str())<0)return false;return profile_item_valid(path)&&inspect(path.c_str(),info)>=0&&info.directory;}
 bool profile_chain(const std::string&path,bool create){for(size_t at=1;at<=path.size();++at)if(at==path.size()||path[at]=='/')if(!profile_directory(path.substr(0,at),create))return false;return true;}
 bool profile_marker(const std::string&path,const std::string&value,bool write){const auto&io=system_io();int fd=io.open(io.context,path.c_str(),write);if(fd<0)return false;bool ok=true;if(write){size_t at=0;while(at<value.size()){auto n=io.write(io.context,fd,value.data()+at,value.size()-at);if(n<=0||uint64_t(n)>value.size()-at){ok=false;break;}at+=size_t(n);}if(ok)ok=io.sync(io.context,fd)==0;}else{char data[2048]{};auto n=io.read(io.context,fd,data,sizeof(data));ok=n==int64_t(value.size())&&!std::memcmp(data,value.data(),value.size());}if(io.close(io.context,fd)<0)ok=false;return ok;}
 bool profile_sync(const std::string&path){const auto&io=system_io();int fd=io.open(io.context,path.c_str(),false);if(fd<0)return false;bool ok=io.sync(io.context,fd)==0;if(io.close(io.context,fd)<0)ok=false;return ok;}
 }
 bool personal_files_snapshot(const char*legacy,std::vector<TreeTransfer::Entry>&entries){entries.clear();if(!legacy||!*legacy)return false;for(const char*name:profile_folders){std::string path=std::string(legacy)+"/"+name;Info info{};int result=inspect(path.c_str(),info);if(result==-ENOENT)continue;if(result<0||!info.directory||!scan_tree(legacy,name,entries,0,true))return false;}return true;}
-bool prepare_user_profile(const char*legacy_value,const char*console_value,const char*target_value,std::string&error){
+bool prepare_user_profile(const char*legacy_value, const char*console_value, const char*target_value,
+                          std::string& error, ProfileLayout layout) {
  error="Invalid profile path";if(!legacy_value||!console_value||!target_value)return false;
  const std::string legacy=legacy_value,console=console_value,target=target_value;
  if(!profile_path(legacy)||!profile_path(console)||!profile_path(target)||target.compare(0,console.size()+1,console+"/")!=0||target.compare(0,legacy.size()+1,legacy+"/")==0)return false;
- if(!profile_chain(legacy,false)||!profile_chain(console,false)){error="Storage is unavailable";return false;}
- const std::string marker="WINBREW_USER_PROFILE_V1\n"+target+"\n";Info existing{};
+ if(!profile_chain(console,false)){error="Storage is unavailable";return false;}
+ const bool portable = layout == ProfileLayout::portable;
+ const std::string marker_name = portable ? "/.winbrew-profile-v2" : "/.winbrew-profile-v1";
+ const std::string marker = portable ? "WINBREW_USER_PROFILE_V2\n" + target.substr(console.size() + 1) + "\n"
+                                     : "WINBREW_USER_PROFILE_V1\n" + target + "\n";
+ Info existing{};
  int target_status=inspect(target.c_str(),existing);
- if(target_status>=0){if(!existing.directory||!profile_chain(target,false)||!profile_marker(target+"/.winbrew-profile-v1",marker,false)){error="Existing profile is not a verified WinBrew profile";return false;}for(const char*name:profile_folders)if(!profile_directory(target+"/"+name,true)){error="Personal folder is unavailable";return false;}error.clear();return true;}
+ if(target_status>=0){if(!existing.directory||!profile_chain(target,false)||!profile_marker(target+marker_name,marker,false)){error="Existing profile is not a verified WinBrew profile";return false;}for(const char*name:profile_folders)if(!profile_directory(target+"/"+name,true)){error="Personal folder is unavailable";return false;}error.clear();return true;}
  if(target_status!=-ENOENT){error="Profile cannot be inspected";return false;}
+ if(!profile_chain(legacy,false)){error="Original personal storage is unavailable";return false;}
  std::vector<TreeTransfer::Entry> before;error="Personal files contain an unsupported or changing item";if(!personal_files_snapshot(legacy.c_str(),before))return false;
  const std::string parent=target.substr(0,target.find_last_of('/')),stage=target+".migrating-v1";error="Profile staging area already exists or is unavailable";
  if(!profile_chain(parent,true)||make_directory(stage.c_str())<0||!profile_item_valid(stage))return false;
@@ -1565,8 +1603,48 @@ bool prepare_user_profile(const char*legacy_value,const char*console_value,const
   for(const auto&entry:transfer.outputs)if(!profile_item_valid(entry.relative)){error="Copied personal item is unavailable";return false;}
  }
  std::vector<TreeTransfer::Entry> after;error="Original personal files changed during migration";if(!personal_files_snapshot(legacy.c_str(),after)||!same_tree(before,after))return false;
- error="Profile verification marker failed";if(!profile_marker(stage+"/.winbrew-profile-v1",marker,true)||!profile_item_valid(stage+"/.winbrew-profile-v1")||!profile_marker(stage+"/.winbrew-profile-v1",marker,false)||!profile_sync(stage))return false;
+ error="Profile verification marker failed";if(!profile_marker(stage+marker_name,marker,true)||!profile_item_valid(stage+marker_name)||!profile_marker(stage+marker_name,marker,false)||!profile_sync(stage))return false;
  Info ready{};int code=0;error="Verified profile could not be published";if(inspect(stage.c_str(),ready)<0||!rename_item(stage.c_str(),ready,target.substr(target.find_last_of('/')+1).c_str(),code)||!profile_sync(parent))return false;
  error.clear();return true;
+}
+
+bool prepare_portable_user_profile(const char* legacy_private, const char* legacy_fixed,
+                                   const char* install_root, std::string& error) {
+  error = "Invalid portable profile path";
+  if (!legacy_private || !legacy_fixed || !install_root || !profile_path(install_root) ||
+      !profile_path(legacy_fixed)) return false;
+
+  const std::string root(install_root), fixed(legacy_fixed);
+  const auto target = root + "/" + kPortableProfilePath;
+  const auto old_portable = root + "/userdata/Users/Default";
+  const auto previous_route = privilege::set_app_user_directory(root + "/userdata/app-state");
+  const bool ready = [&] {
+    Info info{};
+    if (inspect(target.c_str(), info) != -ENOENT)
+      return prepare_user_profile(legacy_private, install_root, target.c_str(), error, ProfileLayout::portable);
+
+    const auto portable_status = inspect(old_portable.c_str(), info);
+    if (portable_status != -ENOENT) {
+      if (portable_status < 0 || !info.directory || !profile_chain(old_portable, false) ||
+          !profile_marker(old_portable + "/.winbrew-profile-v2",
+                          "WINBREW_USER_PROFILE_V2\nuserdata/Users/Default\n", false)) {
+        error = "Previous portable desktop profile could not be verified";
+        return false;
+      }
+      return prepare_user_profile(old_portable.c_str(), install_root, target.c_str(), error, ProfileLayout::portable);
+    }
+
+    const auto fixed_status = inspect(legacy_fixed, info);
+    if (fixed_status == -ENOENT)
+      return prepare_user_profile(legacy_private, install_root, target.c_str(), error, ProfileLayout::portable);
+    if (fixed_status < 0 || !info.directory || !profile_chain(fixed, false) ||
+        !profile_marker(fixed + "/.winbrew-profile-v1", "WINBREW_USER_PROFILE_V1\n" + fixed + "\n", false)) {
+      error = "Existing desktop profile could not be verified";
+      return false;
+    }
+    return prepare_user_profile(legacy_fixed, install_root, target.c_str(), error, ProfileLayout::portable);
+  }();
+  if (!ready) privilege::set_app_user_directory(previous_route);
+  return ready;
 }
 }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "runtime.hpp"
+#include "native_paths.hpp"
 #include "controller.hpp"
 #include "ui_adapter.hpp"
 #include "guarded_runner.hpp"
@@ -80,13 +81,19 @@ namespace ww::steam_integration {
 #if defined(WINE11_EXPERIMENT_UNINSTALL)
 class RuntimeUninstallOperations final : public UninstallOperations {
  public:
-  RuntimeUninstallOperations(Runtime& runtime, playden::homebrew::RuntimeHost& host) : runtime_(runtime), host_(host) {}
+  RuntimeUninstallOperations(Runtime& runtime, playden::homebrew::RuntimeHost& host, std::string source_root)
+      : runtime_(runtime), host_(host), source_root_(std::move(source_root)) {}
   bool Pause() override { return runtime_.PauseDownloadsForRemoval(); }
   bool CancelEmpty() override { return runtime_.CancelEmptyRemoval(); }
   bool Prepare(std::uint32_t app, const std::string& title, bool reinstall, std::uint64_t account) override {
     return runtime_.PrepareRemovedGame(app, title, reinstall, account);
   }
-  bool VerifyTitle(const TitleRemoval& title) override { return VerifyNativeTitleAbsent(host_, title.title()) == TitleObservation::absent; }
+  bool WatchesHomeRemoval() const override { return true; }
+  std::optional<HomeRemovalIdentity> ScanHomeRemoval() override { return runtime_.ScanHomeRemoval(host_); }
+  bool PrepareHomeRemoval(const HomeRemovalIdentity& home) override {
+    return runtime_.PrepareRemovedGame(home.app, home.title, false, 0, &home);
+  }
+  bool VerifyTitle(const TitleRemoval& title) override { return VerifyNativeTitleAbsent(host_, title.title(), source_root_) == TitleObservation::absent; }
   bool RecordTitle(const TitleRemoval& title) override { return runtime_.RecordTitleRemoved(title); }
   bool Retire() override { return runtime_.RetireRemovedGame(); }
   bool Reconcile() override { return runtime_.ReconcileRemovedGame(); }
@@ -104,6 +111,7 @@ class RuntimeUninstallOperations final : public UninstallOperations {
  private:
   Runtime& runtime_;
   playden::homebrew::RuntimeHost& host_;
+  const std::string source_root_;
 };
 #endif
 class Runtime::Impl {
@@ -220,6 +228,9 @@ class Runtime::Impl {
 #if defined(WINE11_CANCEL_CLEANUP_OVERLAY) || defined(WINE11_EXPERIMENT_UNINSTALL)
                      , const playden::platform::ManagedDirectory& state, const playden::platform::ManagedFileLock& state_lease
 #endif
+#if defined(WINE11_EXPERIMENT_UNINSTALL)
+                     , bool portable
+#endif
                      )
         : directory(std::move(directory_arg)), lease(std::move(lease_arg)),
           sessions(parent.private_root, {}, &parent.vault), cm(MakeCm(parent)),
@@ -241,7 +252,8 @@ class Runtime::Impl {
 #endif
                   ), coordinator(service, &traffic) {}
 #elif defined(WINE11_EXPERIMENT_UNINSTALL)
-          uninstall_journal(state, state_lease, directory, lease) {
+          uninstall_journal(state, state_lease, directory, lease), private_state(state), private_lease(state_lease),
+          portable_storage(portable) {
       if (uninstall_journal.Read().phase == UninstallJournal::Phase::absent) StartService();
     }
 #else
@@ -261,6 +273,23 @@ class Runtime::Impl {
 #endif
 #if defined(WINE11_EXPERIMENT_UNINSTALL)
     UninstallJournal uninstall_journal;
+    const playden::platform::ManagedDirectory& private_state;
+    const playden::platform::ManagedFileLock& private_lease;
+    const bool portable_storage;
+    std::string TitleSourceRoot() const {
+      return portable_storage ? (directory.path().parent_path().parent_path() / "homebrew").string()
+                              : "/data/homebrew";
+    }
+    ProtectedState GameLocation(const UninstallTarget& target) const {
+      if (!portable_storage) return InspectProtectedGame(directory, lease, "/data/wine11", target);
+      switch (InspectQuarantine(directory, lease, target)) {
+        case QuarantineState::original: return ProtectedState::original;
+        case QuarantineState::moved: return ProtectedState::retired;
+        case QuarantineState::removed: return ProtectedState::removed;
+        case QuarantineState::blocked: return ProtectedState::blocked;
+      }
+      return ProtectedState::blocked;
+    }
     std::unique_ptr<playden::installs::InstallService> service;
     std::unique_ptr<DownloadCoordinator> coordinator;
     std::optional<playden::installs::InstallSnapshot> maintenance_snapshot;
@@ -304,6 +333,8 @@ class Runtime::Impl {
   std::unique_ptr<TitleRemoval> title_removal;
   std::unique_ptr<RuntimeUninstallOperations> uninstall_operations;
   std::unique_ptr<UninstallFlow> uninstall_flow;
+  std::size_t home_scan_cursor = 0;
+  std::optional<HomeRemovalIdentity> suspected_home_removal;
 #endif
 };
 Runtime::Runtime(std::string root, std::string ca, bool persist)
@@ -351,6 +382,45 @@ std::shared_ptr<BackendUpdates> CreateNativeBackendUpdates(const std::string& ca
   updates->Start();
   return updates;
 }
+std::shared_ptr<BackendUpdates> CreatePortableBackendUpdates(const std::string& ca_bundle, const std::string& state_root) {
+  auto fetch = [ca_bundle](const playden::steam::HttpRequest& request, const std::atomic<bool>& cancel) {
+    playden::steam::HttpClient http(ca_bundle);
+    return http.Perform(request, cancel);
+  };
+#ifdef PLAYDEN_BUNDLED_APP_UPDATE
+  const std::filesystem::path state(state_root);
+  if (!state.is_absolute() || state.filename() != "app-state" || state.parent_path().filename() != "userdata") return {};
+  const auto root = state.parent_path().parent_path();
+  const auto current = InstalledVaporVersion(root.string());
+  if (!current) return {};
+  playden::update::UpdateConfig config;
+  config.bundled_app = true;
+  config.free_bytes = [](const std::string& path) -> std::optional<std::uint64_t> {
+    const auto space = playden::steam::QueryVolumeSpace(path, playden::steam::kConsoleSystemReserve);
+    return space ? std::optional<std::uint64_t>(space->free_bytes) : std::nullopt;
+  };
+  config.latest_release_url = "https://api.github.com/repos/KPKev/WinBrew-11/releases/latest";
+  config.releases_page = "https://github.com/KPKev/WinBrew-11/releases";
+  config.title_id = "PPSA77382";
+  config.installed_root = root.string();
+  config.work_root = (state / "vapor-updates").string();
+  config.kits_root = config.work_root + "/separate-kits";
+  config.current = *current;
+  config.fetch = std::move(fetch);
+  config.hash_file = [](const std::string& path) { return playden::runtime::HashArtifactFile(path); };
+  config.verify_kit = [](const std::string& path) -> std::optional<std::string> {
+    const auto kit = playden::runtime::VerifyInstalledKit(path, playden::runtime::DevelopmentKitAdmission());
+    if (kit.status != playden::runtime::KitManifestStatus::kVerified) return {};
+    return kit.manifest_sha256;
+  };
+  auto updates = std::make_shared<BackendUpdates>(std::move(config), WW_PLAYDEN_BACKEND_VERSION);
+#else
+  (void)state_root;
+  auto updates = std::make_shared<BackendUpdates>(std::move(fetch), WW_PLAYDEN_BACKEND_VERSION);
+#endif
+  updates->Start();
+  return updates;
+}
 void Runtime::AttachBackendUpdates(std::shared_ptr<BackendUpdates> updates) {
   impl_->backend_updates = std::move(updates);
   impl_->ui.attach_backend_updates(impl_->backend_updates);
@@ -374,6 +444,9 @@ bool Runtime::EnableDownloads(playden::platform::ManagedDirectory&& directory
 #if defined(WINE11_CANCEL_CLEANUP_OVERLAY) || defined(WINE11_EXPERIMENT_UNINSTALL)
     , const playden::platform::ManagedDirectory& state, const playden::platform::ManagedFileLock& state_lease
 #endif
+#if defined(WINE11_EXPERIMENT_UNINSTALL)
+    , bool portable_storage
+#endif
     ) {
   using playden::platform::DirectoryPolicy;
   using playden::platform::LockMode;
@@ -381,11 +454,17 @@ bool Runtime::EnableDownloads(playden::platform::ManagedDirectory&& directory
   if (impl_->downloads || impl_->ui.downloads_attached() || directory.policy() != DirectoryPolicy::kPrivate ||
       !directory.path().is_absolute() || directory.path().filename() != "wine11-games" ||
       !directory.Validate()) return false;
+#if defined(WINE11_EXPERIMENT_UNINSTALL)
+  if (portable_storage && directory.path() != state.path() / kPortableGamesRelative) return false;
+#endif
   auto lease = ManagedFileLock::Acquire(directory, "wine11-install.lock", LockMode::kPublisher);
   if (!lease || !lease->Validate(directory, "wine11-install.lock")) return false;
   impl_->downloads = std::make_unique<Impl::DownloadServices>(std::move(directory), std::move(*lease), *impl_
 #if defined(WINE11_CANCEL_CLEANUP_OVERLAY) || defined(WINE11_EXPERIMENT_UNINSTALL)
       , state, state_lease
+#endif
+#if defined(WINE11_EXPERIMENT_UNINSTALL)
+      , portable_storage
 #endif
   );
 #if defined(WINE11_EXPERIMENT_UNINSTALL)
@@ -401,16 +480,35 @@ bool Runtime::AttachGameRemoval(playden::homebrew::RuntimeHost& host) {
     impl_->ui.uninstall_unavailable("Removal downloads service unavailable"); return false;
   }
   std::string reason;
-  if (!VerifyVaporTitleRemover(kVaporTitleRemoverPath, &reason)) {
+  if (!impl_->downloads->portable_storage && !VerifyVaporTitleRemover(kVaporTitleRemoverPath, &reason)) {
     impl_->ui.uninstall_unavailable(reason); return false;
   }
   impl_->title_removal_host = std::make_unique<PlaydenTitleRemovalHost>(host);
-  impl_->title_removal = std::make_unique<TitleRemoval>(*impl_->title_removal_host);
-  impl_->uninstall_operations = std::make_unique<RuntimeUninstallOperations>(*this, host);
+  impl_->title_removal = std::make_unique<TitleRemoval>(*impl_->title_removal_host, impl_->downloads->directory.path());
+  impl_->uninstall_operations = std::make_unique<RuntimeUninstallOperations>(*this, host,
+      impl_->downloads->TitleSourceRoot());
   impl_->uninstall_flow = std::make_unique<UninstallFlow>(*impl_->uninstall_operations, *impl_->title_removal);
   if (!impl_->ui.attach_uninstall(impl_->uninstall_flow.get())) {
     impl_->ui.uninstall_unavailable("Removal controls could not attach"); return false;
   }
+#if defined(PLAYDEN_RUNTIME_PORTABLE_NAMESPACE)
+  if (impl_->downloads->portable_storage) {
+    impl_->ui.attach_winbrew_removal([&host] {
+      const auto state = host.Shared();
+      return state ? WinBrewRemovalStatus{true, state->portable_removal_pending,
+                                         state->portable_removal_ready, state->portable_removal_error}
+                   : WinBrewRemovalStatus{};
+    }, [this, &host] {
+      auto& downloads = *impl_->downloads;
+      if (downloads.uninstall_journal.Read().phase != UninstallJournal::Phase::absent) return false;
+      const bool already_paused = !downloads.coordinator && !downloads.service;
+      if (!already_paused && !PauseDownloadsForRemoval()) return false;
+      if (host.PreparePortableRemoval()) return true;
+      if (!already_paused) (void)CancelEmptyRemoval();
+      return false;
+    });
+  }
+#endif
 #if defined(WINE11_OWNER_BLENDER_ONESHOT)
   auto* downloads = impl_->downloads.get();
   impl_->ui.arm_owner_blender_request([downloads] {
@@ -462,7 +560,69 @@ bool Runtime::CancelEmptyRemoval() {
   d->StartService();
   return d->coordinator && impl_->ui.finish_download_maintenance(d->coordinator.get());
 }
-bool Runtime::PrepareRemovedGame(std::uint32_t app, const std::string& title, bool reinstall, std::uint64_t account) {
+namespace {
+std::string HomeReceiptName(std::uint32_t app) { return "vapor-home-" + std::to_string(app) + ".v1"; }
+
+playden::Bytes HomeReceipt(const HomeRemovalIdentity& identity) {
+  const auto text = HomeRegistrationReceipt(identity.title, identity.device, identity.inode, identity.source_root);
+  return {text.begin(), text.end()};
+}
+}  // namespace
+std::optional<HomeRemovalIdentity> Runtime::ScanHomeRemoval(playden::homebrew::RuntimeHost& host) {
+  auto* d = impl_->downloads.get();
+  const auto state = host.Shared();
+  if (!d || !state || state->status != playden::homebrew::RuntimeHostStatus::kReady ||
+      !state->installs_known || state->removing_app || state->installs.empty()) {
+    impl_->suspected_home_removal.reset();
+    return {};
+  }
+  const auto& record = state->installs[impl_->home_scan_cursor % state->installs.size()];
+  const auto app = record.game.steam_app();
+  const auto scan_next = [&] {
+    impl_->suspected_home_removal.reset();
+    ++impl_->home_scan_cursor;
+  };
+  if (!app || *app != record.runtime_number || !IsVaporTitleId(record.title_id) ||
+      record.state != playden::runtime::PreparationState::kReady || record.moving || record.republish_pending ||
+      record.awaiting_registration || record.recovery_pending ||
+      record.install_path != (d->directory.path() / std::to_string(*app)).string()) {
+    scan_next();
+    return {};
+  }
+  HomeRemovalIdentity identity{*app, record.title_id};
+  if (d->portable_storage) identity.source_root = d->TitleSourceRoot();
+  {
+    const auto uid = playden::ps5::HoldEffectiveUid();
+    struct stat root{};
+    if (!d->directory.Validate() || !d->lease.Validate(d->directory, "wine11-install.lock") ||
+        !d->directory.InspectChild(std::to_string(*app), &root) || !S_ISDIR(root.st_mode) || root.st_uid != geteuid()) {
+      scan_next();
+      return {};
+    }
+    identity.device = static_cast<std::uint64_t>(root.st_dev);
+    identity.inode = static_cast<std::uint64_t>(root.st_ino);
+  }
+  const auto observed = ObserveNativeHomeTitle(record.title_id, d->TitleSourceRoot());
+  const auto uid = playden::ps5::HoldEffectiveUid();
+  const auto name = HomeReceiptName(*app);
+  const auto expected = HomeReceipt(identity);
+  const auto receipt = impl_->storage.ReadDurable(name, 1024);
+  const bool matches = receipt.ok() && receipt.value() == expected;
+  if (observed == TitleObservation::present && !matches) {
+    (void)impl_->storage.WriteDurable(name, expected);
+  } else if (observed == TitleObservation::absent && matches) {
+    if (impl_->suspected_home_removal == identity) {
+      scan_next();
+      return identity;
+    }
+    impl_->suspected_home_removal = identity;
+    return {};
+  }
+  scan_next();
+  return {};
+}
+bool Runtime::PrepareRemovedGame(std::uint32_t app, const std::string& title, bool reinstall, std::uint64_t account,
+                                 const HomeRemovalIdentity* home) {
   auto* d = impl_->downloads.get();
   if (!d || d->coordinator || d->service || !d->maintenance_snapshot || !app || (reinstall && !account)) return false;
   const auto uid = playden::ps5::HoldEffectiveUid();
@@ -477,13 +637,16 @@ bool Runtime::PrepareRemovedGame(std::uint32_t app, const std::string& title, bo
       !d->directory.Validate() || !d->lease.Validate(d->directory, "wine11-install.lock")) return false;
   struct stat info{};
   if (!d->directory.InspectChild(std::to_string(app), &info) || !S_ISDIR(info.st_mode) || info.st_uid != geteuid()) return false;
+  if (home && (home->app != app || home->title != title || home->device != static_cast<std::uint64_t>(info.st_dev) ||
+      home->inode != static_cast<std::uint64_t>(info.st_ino) ||
+      home->source_root != (d->portable_storage ? d->TitleSourceRoot() : std::string{}))) return false;
   const auto operation = playden::RandomUuid();
   const auto bytes = ReadInstalledRegistry(d->directory, d->lease);
   if (!operation || !bytes) return false;
   UninstallJournal::Entry entry;
   entry.phase = UninstallJournal::Phase::intent; entry.app = app; entry.operation = *operation;
   entry.root_device = info.st_dev; entry.root_inode = info.st_ino; entry.title = title;
-  entry.reinstall = reinstall; entry.account = account;
+  entry.reinstall = reinstall; entry.account = account; entry.home_delete = home != nullptr;
   entry.registry_before = *bytes;
   return d->uninstall_journal.Begin(entry);
 }
@@ -491,7 +654,8 @@ bool Runtime::RecordTitleRemoved(const TitleRemoval& removal) {
   auto* d = impl_->downloads.get();
   if (!d || d->coordinator || d->service || removal.state() != TitleRemovalState::removed) return false;
   const auto entry = d->uninstall_journal.Read();
-  if (entry.phase != UninstallJournal::Phase::intent || entry.app != removal.app() || entry.title != removal.title()) return false;
+  if (entry.phase != UninstallJournal::Phase::intent || entry.app != removal.app() || entry.title != removal.title() ||
+      entry.home_delete != removal.deletes_saves()) return false;
   return d->uninstall_journal.Advance(entry, UninstallJournal::Phase::title_removed);
 }
 bool Runtime::RetireRemovedGame() {
@@ -500,8 +664,13 @@ bool Runtime::RetireRemovedGame() {
   const auto entry = d->uninstall_journal.Read();
   if (entry.phase != UninstallJournal::Phase::title_removed) return false;
   const UninstallTarget target{entry.app, entry.operation, entry.root_device, entry.root_inode};
-  auto state = InspectProtectedGame(d->directory, d->lease, "/data/wine11", target);
-  if (state == ProtectedState::original) state = RetireProtectedGame(d->directory, d->lease, "/data/wine11", target);
+  auto state = d->GameLocation(target);
+  if (d->portable_storage && state != ProtectedState::retired) {
+    state = QuarantineInstalled(d->directory, d->lease, target) == QuarantineState::moved
+        ? ProtectedState::retired : ProtectedState::blocked;
+  } else if (state == ProtectedState::original) {
+    state = RetireProtectedGame(d->directory, d->lease, "/data/wine11", target);
+  }
   if (state != ProtectedState::retired) return false;
   return d->uninstall_journal.Advance(entry, UninstallJournal::Phase::game_retired);
 }
@@ -511,7 +680,7 @@ bool Runtime::ReconcileRemovedGame() {
   const auto entry = d->uninstall_journal.Read();
   if (entry.phase != UninstallJournal::Phase::game_retired) return false;
   const UninstallTarget target{entry.app, entry.operation, entry.root_device, entry.root_inode};
-  if (InspectProtectedGame(d->directory, d->lease, "/data/wine11", target) != ProtectedState::retired) return false;
+  if (d->GameLocation(target) != ProtectedState::retired) return false;
   const auto plan = PlanInstalledRegistryRow(entry.app, entry.registry_before);
   if (!plan) return false;
   const auto result = RemoveInstalledRegistryRow(d->directory, d->lease, *plan);
@@ -524,16 +693,21 @@ bool Runtime::CleanupRemovedGame() {
   const auto entry = d->uninstall_journal.Read();
   if (entry.phase != UninstallJournal::Phase::registry_removed) return false;
   const UninstallTarget target{entry.app, entry.operation, entry.root_device, entry.root_inode};
-  auto state = InspectProtectedGame(d->directory, d->lease, "/data/wine11", target);
+  auto state = d->GameLocation(target);
+  if (d->portable_storage) {
+    if (state == ProtectedState::retired &&
+        RemoveQuarantined(d->directory, d->lease, target) == QuarantineState::removed)
+      state = ProtectedState::removed;
+  } else {
 #if defined(WINE11_PAYLOAD_GAME_CLEANUP)
   const auto valid = [&] {
     const auto now = d->uninstall_journal.Read();
     return !d->coordinator && !d->service && now.phase == UninstallJournal::Phase::registry_removed &&
         now.app == entry.app && now.operation == entry.operation && now.root_device == entry.root_device &&
         now.root_inode == entry.root_inode && now.title == entry.title && now.reinstall == entry.reinstall &&
-        now.account == entry.account && now.registry_before == entry.registry_before;
+        now.account == entry.account && now.home_delete == entry.home_delete && now.registry_before == entry.registry_before;
   };
-  const auto observed = [&] { return InspectProtectedGame(d->directory, d->lease, "/data/wine11", target); };
+  const auto observed = [&] { return d->GameLocation(target); };
   const auto dispatch = [] {
     if (vapor_game_cleaner_size < 4 || vapor_game_cleaner_size > 4 * 1024 * 1024) return false;
     const std::string elf(reinterpret_cast<const char*>(vapor_game_cleaner), vapor_game_cleaner_size);
@@ -549,11 +723,16 @@ bool Runtime::CleanupRemovedGame() {
 #else
   if (state == ProtectedState::retired) state = RemoveProtectedGame(d->directory, d->lease, "/data/wine11", target);
 #endif
-  if (state != ProtectedState::removed) return false;
+  }
+  if (state != ProtectedState::removed ||
+      (entry.home_delete && !RemoveLocalCloudCache(d->private_state, d->private_lease, entry.app))) return false;
 #if defined(WINE11_OWNER_RETIRE_RECOVERY)
   if (entry.app == 365670 && entry.title == "FAKE78008" && !entry.reinstall &&
       !CleanupOwnerTitleQuarantine(d->directory, d->lease, BlenderOwnerTitleRecovery())) return false;
 #endif
+  const auto uid = playden::ps5::HoldEffectiveUid();
+  const auto receipt = impl_->storage.RemoveDurable(HomeReceiptName(entry.app));
+  if (!receipt.ok() && receipt.error() != playden::StorageError::kNotFound) return false;
   return d->uninstall_journal.Advance(entry, UninstallJournal::Phase::quarantine_removed);
 }
 UninstallJournal::Entry Runtime::CurrentRemoval() const {
@@ -568,7 +747,8 @@ bool Runtime::ClaimOwnerRetireRecovery(const UninstallJournal::Entry& expected) 
   if (live.phase != expected.phase || live.app != expected.app || live.title != expected.title ||
       live.operation != expected.operation || live.root_device != expected.root_device ||
       live.root_inode != expected.root_inode || live.reinstall != expected.reinstall ||
-      live.account != expected.account || live.registry_before != expected.registry_before) return false;
+      live.account != expected.account || live.home_delete != expected.home_delete ||
+      live.registry_before != expected.registry_before) return false;
   struct stat game{};
   if (!d->directory.InspectChild("365670", &game) || !S_ISDIR(game.st_mode) || game.st_uid != geteuid() ||
       static_cast<std::uint64_t>(game.st_dev) != live.root_device ||
@@ -581,7 +761,7 @@ bool Runtime::RecordRecoveredTitleAbsent(playden::homebrew::RuntimeHost& host) {
   if (!d || d->coordinator || d->service) return false;
   const auto entry = d->uninstall_journal.Read();
   if (entry.phase != UninstallJournal::Phase::intent ||
-      VerifyNativeTitleAbsent(host, entry.title) != TitleObservation::absent) return false;
+      VerifyNativeTitleAbsent(host, entry.title, d->TitleSourceRoot()) != TitleObservation::absent) return false;
   return d->uninstall_journal.Advance(entry, UninstallJournal::Phase::title_removed);
 }
 bool Runtime::RecoverRemovedGame() {
@@ -601,7 +781,7 @@ bool Runtime::FinishRemovedGame() {
   const auto entry = d->uninstall_journal.Read();
   if (entry.phase != UninstallJournal::Phase::quarantine_removed || entry.reinstall) return false;
   const UninstallTarget target{entry.app, entry.operation, entry.root_device, entry.root_inode};
-  if (InspectProtectedGame(d->directory, d->lease, "/data/wine11", target) != ProtectedState::removed) return false;
+  if (d->GameLocation(target) != ProtectedState::removed) return false;
 #if defined(WINE11_OWNER_RETIRE_RECOVERY)
   if (entry.app == 365670 && entry.title == "FAKE78008" &&
       !OwnerTitleQuarantineAbsent(d->directory, d->lease, BlenderOwnerTitleRecovery())) return false;
@@ -631,7 +811,7 @@ UninstallFinish Runtime::FinishReinstalledGame(std::uint64_t account) {
   if (!plan) return UninstallFinish::failed;
   if (entry.phase == UninstallJournal::Phase::quarantine_removed) {
     const UninstallTarget target{entry.app, entry.operation, entry.root_device, entry.root_inode};
-    if (d->service || d->coordinator || InspectProtectedGame(d->directory, d->lease, "/data/wine11", target) != ProtectedState::removed ||
+    if (d->service || d->coordinator || d->GameLocation(target) != ProtectedState::removed ||
         RemoveInstalledRegistryRow(d->directory, d->lease, *plan) != RegistryRemoval::already_absent ||
         !d->uninstall_journal.Advance(entry, UninstallJournal::Phase::queue_intent)) return UninstallFinish::failed;
     entry = d->uninstall_journal.Read();

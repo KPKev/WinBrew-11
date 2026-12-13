@@ -29,4 +29,18 @@ class Recycle(unittest.TestCase):
   for content in (b'first',b'second'):
    p=self.docs/'same';p.write_bytes(content);c.recycle(c.capture(str(p)))
   self.assertEqual(sorted(x.read_bytes() for x in (self.docs/'.winbrew-trash').glob('*/same')),[b'first',b'second'])
+ def test_portable_profile_writes_relative_recovery_metadata_to_desktop(self):
+  desktop = self.root/'Desktop'; desktop.mkdir()
+  c.ROOTS = ((str(self.docs), 'Documents'), (str(desktop), 'Desktop'))
+  p = self.docs/'scene.blend'; p.write_bytes(b'scene')
+  target = Path(c.recycle(c.capture(str(p))))
+  self.assertEqual(target.parent.parent, desktop/'.winbrew-trash')
+  self.assertEqual(target.read_bytes(), b'scene')
+  self.assertEqual((target.parent/'.winbrew-original-location').read_text(), 'WINBREW-ORIGIN-2\nDocuments/scene.blend')
+ def test_portable_roots_reject_foreign_locations(self):
+  profile = '/mnt/ext0/homebrew/PPSA77382/userdata/app-state/Users/Default'
+  self.assertEqual(c.profile_roots(profile)[0], (r'Z:\mnt\ext0\homebrew\PPSA77382\userdata\app-state\Users\Default\Documents', 'Documents'))
+  for path in ('', '/data/WinBrew/Users/Default', profile + '/../Default', profile.replace('ext0', 'ext9')):
+   with self.assertRaises(ValueError):
+    c.profile_roots(path)
 if __name__=='__main__':unittest.main()

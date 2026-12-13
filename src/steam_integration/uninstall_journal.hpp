@@ -7,6 +7,13 @@
 #include <string>
 
 namespace ww::steam_integration {
+struct HomeRemovalIdentity {
+  std::uint32_t app = 0;
+  std::string title;
+  std::uint64_t device = 0, inode = 0;
+  std::string source_root{};
+  bool operator==(const HomeRemovalIdentity&) const = default;
+};
 // Persistence only: this journal never removes a file, title or registry row.
 // A single serialized worker must hold both leases and independently verify
 // each completed effect before advancing. Unknown/corrupt state must block
@@ -25,6 +32,7 @@ class UninstallJournal {
     bool reinstall = false;
     std::uint64_t account = 0;  // Stable Steam account ID; never an authentication secret.
     std::string registry_before{}; // Private, exact snapshot; no credentials.
+    bool home_delete = false;
   };
   UninstallJournal(const playden::platform::ManagedDirectory& state,
                    const playden::platform::ManagedFileLock& state_lock,

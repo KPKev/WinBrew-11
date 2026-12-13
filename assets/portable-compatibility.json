@@ -1,0 +1,136 @@
+{
+  "runtimes": [
+    {
+      "app_id": 730,
+      "legacy_manifest_sha256": "d7cf3ed3221f8e8a7eb571522363efc21a5540699b6b20b3226cf30012732259",
+      "manifest": {
+        "mode": "0644",
+        "path": "vapor-runtime.json",
+        "sha256": "68e834e1c83422a09dc71a5628fcfd36bdda7144402d6d8d1853ce6c16c06565",
+        "size": 339035
+      },
+      "replacements": [
+        {
+          "mode": "0644",
+          "path": "lib/wine/i386-windows/d3d11.dll",
+          "sha256": "ba3000dd5d3adae1e7c3c6edf2410cc4ff8edbf6fd12c3cfa1091196ceb1f45d",
+          "size": 2920448
+        },
+        {
+          "mode": "0644",
+          "path": "lib/wine/i386-windows/faultrep.dll",
+          "sha256": "02b88f46142406f3af041cf5d53b369d5a641e78dcb01a575dfb80a34ef052e7",
+          "size": 77824
+        },
+        {
+          "mode": "0644",
+          "path": "lib/wine/i386-windows/secur32.dll",
+          "sha256": "14fcf6c74695d1318834a991c583065b542ab90c058aef5309f64227772417ff",
+          "size": 495616
+        },
+        {
+          "mode": "0644",
+          "path": "lib/wine/i386-windows/vcruntime140.dll",
+          "sha256": "16a18c5d473d40c2bc8ee05df267ccaed4b514b4b804456d5c824fb579e123ee",
+          "size": 73728
+        },
+        {
+          "mode": "0644",
+          "path": "lib/wine/i386-windows/winmm.dll",
+          "sha256": "e805f8d7c8cd61d7eae7b39c917cde6355b52c2a4dbc1ae5082ec1f93bdaecfb",
+          "size": 802816
+        },
+        {
+          "mode": "0644",
+          "path": "lib/wine/x86_64-windows/dsrole.dll",
+          "sha256": "d77b9edbcc59651b0a923ae07d61fc40d8f06618931041c2b0c5c7bcde039cc2",
+          "size": 65536
+        },
+        {
+          "mode": "0644",
+          "path": "lib/wine/x86_64-windows/propsys.dll",
+          "sha256": "e54a23de7d830e9d98b2140b3d637b995e4d1ab9468a15b35299f78ce9105b4b",
+          "size": 692224
+        },
+        {
+          "mode": "0644",
+          "path": "runtime-inventory.json",
+          "sha256": "50b0fdd45d7db52a36f0f242b16b65fa1c453d5e3d1ad21e3731a52307c887e5",
+          "size": 191300
+        }
+      ]
+    },
+    {
+      "app_id": 365670,
+      "legacy_manifest_sha256": "4021aa951c421d520e3c2ddfc719315428f6369b4ee588a11af1c0d9491be9e2",
+      "manifest": {
+        "mode": "0644",
+        "path": "vapor-runtime.json",
+        "sha256": "3716292e7cfe4d285fa3126226949b754463dd2194f8e74fbfd9a84e162dd9c2",
+        "size": 340315
+      },
+      "replacements": [
+        {
+          "mode": "0644",
+          "path": "lib/wine/i386-windows/d3d11.dll",
+          "sha256": "ba3000dd5d3adae1e7c3c6edf2410cc4ff8edbf6fd12c3cfa1091196ceb1f45d",
+          "size": 2920448
+        },
+        {
+          "mode": "0644",
+          "path": "lib/wine/i386-windows/faultrep.dll",
+          "sha256": "02b88f46142406f3af041cf5d53b369d5a641e78dcb01a575dfb80a34ef052e7",
+          "size": 77824
+        },
+        {
+          "mode": "0644",
+          "path": "lib/wine/i386-windows/secur32.dll",
+          "sha256": "14fcf6c74695d1318834a991c583065b542ab90c058aef5309f64227772417ff",
+          "size": 495616
+        },
+        {
+          "mode": "0644",
+          "path": "lib/wine/i386-windows/vcruntime140.dll",
+          "sha256": "16a18c5d473d40c2bc8ee05df267ccaed4b514b4b804456d5c824fb579e123ee",
+          "size": 73728
+        },
+        {
+          "mode": "0644",
+          "path": "lib/wine/i386-windows/winmm.dll",
+          "sha256": "e805f8d7c8cd61d7eae7b39c917cde6355b52c2a4dbc1ae5082ec1f93bdaecfb",
+          "size": 802816
+        },
+        {
+          "mode": "0644",
+          "path": "lib/wine/x86_64-windows/dsrole.dll",
+          "sha256": "d77b9edbcc59651b0a923ae07d61fc40d8f06618931041c2b0c5c7bcde039cc2",
+          "size": 65536
+        },
+        {
+          "mode": "0644",
+          "path": "lib/wine/x86_64-windows/propsys.dll",
+          "sha256": "e54a23de7d830e9d98b2140b3d637b995e4d1ab9468a15b35299f78ce9105b4b",
+          "size": 692224
+        },
+        {
+          "mode": "0644",
+          "path": "runtime-inventory.json",
+          "sha256": "6477907106e9aafbc37fca276b514e3e4e4a54b17113a761207844c9aaa0595e",
+          "size": 191300
+        },
+        {
+          "mode": "0755",
+          "path": "title/eboot.bin",
+          "sha256": "444bdd3a4a82f847fec23298af113b74bb473a7a671d639ae0c567772146345b",
+          "size": 290649
+        },
+        {
+          "mode": "0644",
+          "path": "title/native-title-build.json",
+          "sha256": "fd136b71efe2b9e5e784f8b8652f5295edd953ab4ffd933d24c332a6feaf9abc",
+          "size": 542
+        }
+      ]
+    }
+  ]
+}

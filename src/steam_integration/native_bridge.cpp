@@ -8,13 +8,19 @@ NativeBridge::~NativeBridge() {
   if (game_host_) game_host_->Shutdown();
   if (shell_.steam == attached_) shell_.steam = nullptr;
 }
-bool NativeBridge::Start(const char* root, int anchor, const char* ca, int game_data_anchor) {
+bool NativeBridge::Start(const char* root, int anchor, const char* ca, int game_data_anchor,
+                         int portable_legacy_anchor) {
   if (shell_.steam) return false;
-  return startup_.Start(root, anchor, ca, game_data_anchor);
+  const bool started = startup_.Start(root, anchor, ca, game_data_anchor, portable_legacy_anchor);
+  shell_.steam_startup_failed = !started;
+  return started;
 }
 NativeStartupState NativeBridge::Tick() {
   const auto state = startup_.Poll();
-  if (state == NativeStartupState::ready && !attached_ && !shell_.steam) {
+  if (state == NativeStartupState::failed) shell_.steam_startup_failed = true;
+  const bool account_only = state == NativeStartupState::account_only;
+  if ((state == NativeStartupState::ready || account_only) && !attached_ && !shell_.steam) {
+    shell_.steam_storage_unavailable = account_only;
     attached_ = startup_.ui();
     shell_.steam = attached_;
   }

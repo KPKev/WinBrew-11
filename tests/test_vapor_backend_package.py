@@ -45,11 +45,29 @@ class BackendPackageTest(unittest.TestCase):
                 for name,year in [('first',2020),('second',2021)]:
                     with mock.patch('zipfile.time.localtime',return_value=(year,1,2,3,4,6,0,0,0)):
                         module.package(app,kit,root/name)
+                module.package(app,kit,root/'bundled',bundle_runtime=True)
+                kit_manifest = json.loads((kit/'manifest.json').read_text())
+                kit_manifest['vapor_backend'] = {'storage_layout':'portable-winbrew'}
+                (kit/'manifest.json').write_text(json.dumps(kit_manifest))
+                with self.assertRaisesRegex(ValueError, 'same storage layout'):
+                    module.package(app,kit,root/'incompatible',bundle_runtime=True)
+                (app/'manifest.json').write_text(json.dumps({'files':files,'storage_layout':'portable-winbrew'}))
+                with self.assertRaisesRegex(ValueError, 'must be bundled'):
+                    module.package(app,kit,root/'split-portable')
+                module.package(app,kit,root/'portable',bundle_runtime=True)
             for name in ['WinBrew-11-v1.18.0.zip','Vapor-backend-kit-0.28.zip']:
                 self.assertEqual(real_sha(root/'first'/name),real_sha(root/'second'/name))
             with zipfile.ZipFile(root/'first/Vapor-backend-kit-0.28.zip') as z:
                 self.assertEqual(z.read('release-notices/LICENSES/test.txt'),b'synthetic license')
                 self.assertEqual(z.getinfo('release-notices/LICENSES/test.txt').date_time,(2026,11,16,0,0,0))
+            bundled = root/'bundled'
+            self.assertEqual([p.name for p in bundled.iterdir()], ['WinBrew-11-bundled-runtime-candidate.zip'])
+            with zipfile.ZipFile(bundled/'WinBrew-11-bundled-runtime-candidate.zip') as z:
+                self.assertTrue(all(name.startswith('PPSA77382/') for name in z.namelist()))
+                self.assertEqual(z.read('PPSA77382/eboot.bin'),b'synthetic app')
+                self.assertEqual(z.read('PPSA77382/runtime/base-kit/wine.txt'),b'synthetic runtime')
+                self.assertEqual(z.read('PPSA77382/runtime/base-kit-notices/LICENSES/test.txt'),b'synthetic license')
+                self.assertEqual(z.getinfo('PPSA77382/runtime/base-kit/wine.txt').external_attr >> 16,0o100644)
 
 if __name__ == '__main__':
     unittest.main()

@@ -25,6 +25,21 @@ std::optional<playden::homebrew::RuntimeHostConfig> BuildNativeHostConfig(const 
   };
   config.boundary = root;
   config.state_root = root / "runtime-state";
+  if (inputs.portable_storage) {
+    auto data = inputs.state.OpenChild("data", DirectoryPolicy::kPrivate);
+    auto wine = data ? data->OpenChild("wine11", DirectoryPolicy::kPrivate) : std::nullopt;
+    auto games = wine ? wine->OpenChild("wine11-games", DirectoryPolicy::kPrivate) : std::nullopt;
+    if (!games) return std::nullopt;
+    auto titles = data->OpenChild("homebrew", DirectoryPolicy::kPrivate, true);
+    if (!titles || !titles->Sync() || !data->Sync() || !valid_state()) return std::nullopt;
+    config.host_namespace_prefix = root;
+#if defined(PLAYDEN_RUNTIME_PORTABLE_NAMESPACE)
+    config.portable_namespace = true;
+#endif
+    config.package_paths.host_data_root = data->path();
+    config.session_data_root = data->path();
+    config.homebrew_root = titles->path();
+  }
   config.runtime_dir = runtime_dir.string();
   config.registry_transport = [valid_state, registry = inputs.registry](const std::string& route, const std::string& body) {
     return valid_state() ? registry(route, body) : std::optional<std::string>{};
@@ -59,6 +74,15 @@ std::optional<playden::homebrew::RuntimeHostConfig> BuildNativeHostConfig(const 
     if (error) *error = "WinBrew 11's game state is unavailable.";
     return false;
   };
+#if defined(PLAYDEN_RUNTIME_PORTABLE_NAMESPACE)
+  if (inputs.portable_storage) {
+    config.remove_title_enrollment = [valid_state, remove = MakeTitleListRemover(inputs.titles)](const std::string& title, std::string* error) {
+      if (valid_state()) return playden::ps5::WithRoot([&] { return remove(title, error); });
+      if (error) *error = "WinBrew 11's game state is unavailable.";
+      return false;
+    };
+  }
+#endif
   config.package_operations.hash_file = rt::HashArtifactFile;
   config.package_operations.hash_bytes = rt::HashArtifactBytes;
   config.package_operations.free_bytes = [](const fs::path& path) -> std::optional<std::uint64_t> {

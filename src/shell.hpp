@@ -159,7 +159,10 @@ struct Shell {
   void file_drive_refresh();
   char console_storage_root[1024]{},user_files_root[1024]{};
   std::string file_c_root() const;
-  bool configure_console_storage(const char *,const char *);
+  bool configure_console_storage(const char *, const char *, fileops::ProfileLayout = fileops::ProfileLayout::fixed);
+  bool configure_portable_storage(const char* install_root, const char* legacy_fixed);
+  bool finish_storage_setup(const char* console, const char* profile, bool ready, const std::string& error);
+  bool portable_storage = false;
   std::string file_user_root() const;
   std::string file_friendly_path(const char *) const;
   std::string file_current_label() const;
@@ -227,6 +230,7 @@ struct Shell {
   games::Inventory game_inventory;
   int library_selection = -1, library_page = 0;
   bool library_downloads = false, steam_panel = false;
+  bool steam_switch_pending = false, steam_startup_failed = false, steam_storage_unavailable = false;
   SteamUi *steam = nullptr;
   VaporShortcuts vapor_shortcuts;
   std::uint32_t rendered_shortcut_apps[VaporShortcuts::Capacity]{};
@@ -236,6 +240,7 @@ struct Shell {
   std::function<bool()> backend_update_action;
   std::uint32_t steam_setup_confirmation_app = 0;
   std::uint32_t steam_manage_confirmation_app = 0;
+  bool winbrew_removal_confirmation = false;
   bool steam_manage_reinstall = false;
   int steam_home_columns = 4;
   int steam_home_row = 0, steam_home_items[6]{-1,-1,-1,-1,-1,-1};
@@ -263,7 +268,8 @@ struct Shell {
   bool steam_scroll_drag = false, steam_home_drag = false, steam_queue_drag = false;
   float steam_scroll_fraction = 0;
   std::uint32_t steam_art_app = 0;
-  std::string steam_description, steam_genres;
+  std::string steam_description, steam_genres, steam_store_notes;
+  bool steam_show_store_notes = false;
   SteamNewsState steam_news_state = SteamNewsState::pending;
   std::string steam_news_title, steam_news_feed, steam_news_description;
   std::uint64_t steam_news_published = 0;
@@ -272,7 +278,7 @@ struct Shell {
   std::vector<std::uint32_t> vapor_badge_pixels;
   int vapor_badge_width = 0, vapor_badge_height = 0;
   int steam_art_width = 0, steam_art_height = 0;
-  bool steam_art_fallback = false;
+  bool steam_art_fallback = false, steam_details_complete = false;
   std::vector<std::uint32_t> steam_art_pixels;
   int steam_logo_width = 0, steam_logo_height = 0;
   std::vector<std::uint32_t> steam_logo_pixels;

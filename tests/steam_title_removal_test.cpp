@@ -7,7 +7,7 @@ struct Fake : TitleRemovalHost {
   std::shared_ptr<RuntimeSnapshot> snapshot = std::make_shared<RuntimeSnapshot>();
   int requests = 0; std::uint32_t requested = 0;
   std::shared_ptr<const RuntimeSnapshot> Snapshot() const override { return snapshot; }
-  void Remove(std::uint32_t app) override { ++requests; requested = app; }
+  void Remove(std::uint32_t app, bool delete_saves) override { assert(!delete_saves); ++requests; requested = app; }
 };
 int main() {
   Fake host; host.snapshot->status = RuntimeHostStatus::kReady; host.snapshot->installs_known = true;
@@ -19,6 +19,12 @@ int main() {
   assert(!removal.Begin(365670, "FAKE78008") && host.requests == 0);
   host.snapshot->installs[0] = record;
   assert(!removal.Begin(365670, "FAKE78007")); assert(host.requests == 0);
+  auto duplicate = record;
+  duplicate.runtime_number = 365671;
+  duplicate.game = GameId::Steam(365671);
+  host.snapshot->installs.push_back(duplicate);
+  assert(!removal.Begin(365670, "FAKE78008") && host.requests == 0);
+  host.snapshot->installs.pop_back();
   assert(removal.Begin(365670, "FAKE78008") && host.requests == 1);
   assert(!removal.Begin(365670, "FAKE78008"));
   ++host.snapshot->removals_handled; removal.Tick(); assert(removal.state() == TitleRemovalState::waiting);
@@ -27,4 +33,8 @@ int main() {
   host.snapshot->installs.push_back(record); assert(removal.Begin(365670, "FAKE78008"));
   ++host.snapshot->removals_handled; host.snapshot->removal_failures[365670] = "unregister refused";
   removal.Tick(); assert(removal.state() == TitleRemovalState::failed && removal.message() == "unregister refused");
+  TitleRemoval relocated(host, "/data/WinBrew/wine11-games");
+  assert(!relocated.CanBegin(365670, "FAKE78008"));
+  host.snapshot->installs[0].install_path = "/data/WinBrew/wine11-games/365670";
+  assert(relocated.CanBegin(365670, "FAKE78008"));
 }

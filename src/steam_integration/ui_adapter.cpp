@@ -19,6 +19,23 @@ bool UiAdapter::backend_maintenance_idle() const {
       !(preparation_ && preparation_->Busy()) && !(launch_ && launch_->Busy()) &&
       !(cloud_preflight_ && cloud_preflight_->Busy());
 }
+void UiAdapter::attach_winbrew_removal(std::function<WinBrewRemovalStatus()> status, std::function<bool()> prepare) {
+  winbrew_removal_status_ = std::move(status);
+  winbrew_removal_prepare_ = std::move(prepare);
+}
+WinBrewRemovalStatus UiAdapter::winbrew_removal_status() const {
+  auto status = winbrew_removal_status_ ? winbrew_removal_status_() : WinBrewRemovalStatus{};
+  if (!status.pending && !status.ready && !winbrew_removal_error_.empty()) status.message = winbrew_removal_error_;
+  return status;
+}
+bool UiAdapter::prepare_winbrew_removal() {
+  if (winbrew_removal_prepare_ && winbrew_removal_prepare_()) {
+    winbrew_removal_error_.clear();
+    return true;
+  }
+  winbrew_removal_error_ = "Close running games and wait for downloads to stop, then retry.";
+  return false;
+}
 BackendUpdateStatus UiAdapter::backend_update_status() const {
   if (backend_updates_) return backend_updates_->Snapshot();
   BackendUpdateStatus out; out.message = "Backend update service is unavailable in this build."; return out;
@@ -101,6 +118,11 @@ void UiAdapter::tick() {
     if (download_recovery_ && uninstall_->state() == UninstallFlowState::idle) (void)uninstall_->Recover();
 #endif
     uninstall_->Tick();
+#if !defined(WINE11_OWNER_INSPECT_ONLY)
+    uninstall_->ProbeHomeRemoval(downloads_ && downloads_->MaintenanceReady() && !download_maintenance_ &&
+        !pending_play_ && !(preparation_ && preparation_->Busy()) &&
+        !(launch_ && launch_->Busy()) && !(cloud_preflight_ && cloud_preflight_->Busy()));
+#endif
   }
 #endif
   if (game_details_) {

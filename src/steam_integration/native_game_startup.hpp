@@ -21,7 +21,8 @@ class NativeGameStartup {
   NativeGameStartup& operator=(const NativeGameStartup&) = delete;
   bool Start(const char* state_root, int anchor, const char* ca, std::string runtime_dir,
              Provision provision, playden::ps5::TitleRegistry::Transport registry,
-             NativeTitleLauncher launcher, int game_data_anchor = -1);
+             NativeTitleLauncher launcher, int game_data_anchor = -1,
+             int portable_legacy_anchor = -1);
   GameStartupState Tick();
  private:
   std::mutex mutex_;

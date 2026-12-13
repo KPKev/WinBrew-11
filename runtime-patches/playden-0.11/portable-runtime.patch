@@ -1,0 +1,810 @@
+--- a/src/homebrew/runtime_host.hpp
++++ b/src/homebrew/runtime_host.hpp
+@@ -66,6 +66,7 @@
+   std::string detail;
+ };
+ 
++#define PLAYDEN_RUNTIME_PORTABLE_NAMESPACE 1
+ struct RuntimeHostConfig {
+   // Existing trusted parent of state_root (for example /data).
+   std::filesystem::path boundary;
+@@ -74,6 +75,9 @@
+   std::filesystem::path homebrew_root = "/data/homebrew";
+   // Host-test namespace prefix for console paths; empty on the console.
+   std::filesystem::path host_namespace_prefix;
++  // The installed Vapor folder provides the same logical /data tree on
++  // every volume. Public game roots refer to the current physical tree.
++  bool portable_namespace = false;
+   // Empty members use the native SQLite inventory and process activity readers.
+   ps5::NativeCoordinatorOperations native;
+   ps5::TitleRegistry::Transport registry_transport;
+@@ -165,6 +169,7 @@
+   // helper reads with these bytes: one title ID per line (worker only). Empty: a kit with one
+   // shell for every game can't prepare games.
+   std::function<bool(const std::string& contents, std::string* error)> write_title_allow_list;
++  std::function<bool(const std::string& title_id, std::string* error)> remove_title_enrollment;
+   // How long removal waits for the console to drop an unregistered title.
+   int removal_confirm_polls = 30;
+   std::chrono::milliseconds removal_poll_interval{1000};
+@@ -394,6 +399,9 @@
+   std::optional<std::uint32_t> removing_app;
+   std::map<std::uint32_t, std::string> removal_failures;
+   std::uint64_t removals_handled = 0;
++  bool portable_removal_pending = false;
++  bool portable_removal_ready = false;
++  std::string portable_removal_error;
+   // Game data kept when a game was uninstalled (bottles with no install record).
+   std::vector<KeptBottleView> kept_bottles;
+   // Unrecorded PS5 titles, and their queued/running deletion or latest failure (keyed by title ID).
+@@ -579,6 +587,7 @@
+   // Queues removal of a game's PS5 title. Its bottle (saves and settings) is kept
+   // unless delete_saves; an interrupted removal continues with its first choice.
+   void Remove(std::uint32_t runtime_number, bool delete_saves);
++  bool PreparePortableRemoval();
+   // Queues deletion of a game's kept bottle.
+   void DeleteKeptBottle(std::uint32_t runtime_number);
+   // Deletes only a scanned leftover's PS5 title and registration; its game files and saves stay.
+@@ -895,7 +904,9 @@
+   // Removes a game's PS5 title; empty when it has none left, otherwise why not.
+   // moving: the title goes because its game was installed again elsewhere (journal "remove-move"),
+   // so Prepare, not Uninstall, finishes a removal that stopped part way.
+-  std::string RunRemove(Composition& composition, std::uint32_t runtime_number, bool delete_saves, bool moving = false);
++  std::string RunRemove(Composition& composition, std::uint32_t runtime_number, bool delete_saves,
++                        bool moving = false, bool whole_install = false);
++  std::string RunPreparePortableRemoval(Composition& composition);
+   struct RemovalFailure { std::string code, message; };
+   std::optional<RemovalFailure> RetireTitle(Composition& composition, const std::string& title_id,
+                                            const std::string& operation_id,
+@@ -1006,6 +1017,7 @@
+     bool delete_saves = false;
+     std::optional<LeftoverDelete> leftover;
+     std::uint64_t order = 0;
++    bool portable_install = false;
+   };
+   std::vector<RemovalRequest> remove_requests_;
+   std::uint64_t next_work_order_ = 0;
+--- a/src/homebrew/runtime_host.cpp
++++ b/src/homebrew/runtime_host.cpp
+@@ -4,6 +4,7 @@
+ #include "homebrew/runtime_host.hpp"
+ #include "cs2_runtime_files.hpp"
+ #include "blender_runtime_files.hpp"
++#include "portable_compatibility_files.hpp"
+ #include "blender_artifact_migration.hpp"
+ #include "blender_shared_upgrade.hpp"
+ #include "blender_shared_enrollment.hpp"
+@@ -380,7 +381,8 @@
+                      return coordinator ? coordinator->Availability(title) : rt::NativeTitleAvailability{};
+                    }),
+         records(repository),
+-        registry(config.registry_transport) {}
++        registry(config.registry_transport, config.portable_namespace ? config.homebrew_root.string() : "/data/homebrew",
++                 config.portable_namespace) {}
+ 
+   playden::Storage storage;
+   // PS5 titles removed while Playden runs: the console keeps their registration until Playden
+@@ -523,10 +525,20 @@
+ 
+ void RuntimeHost::Prepare(RuntimePrepareRequest request) {
+   request.game = GameOf(request.game, request.runtime_number);
++  if (config_.portable_namespace) {
++    const auto app = request.game.steam_app();
++    const auto logical = "/data/wine11/wine11-games/" + std::to_string(request.runtime_number);
++    if (app && *app == request.runtime_number && request.volume_id == "internal" &&
++        !config_.host_namespace_prefix.empty() && HostPath(logical).string() == request.install_path)
++      request.install_path = logical;
++    else
++      request.install_path.clear();  // Report refusal on the normal worker path.
++  }
+   {
+     std::lock_guard<std::mutex> lock(mutex_);
+     if (stopping_) return;
+     // A game asked for again keeps its place, with the newer request (launch options may have arrived).
++    if (snapshot_.portable_removal_pending || snapshot_.portable_removal_ready) return;
+     const auto queued = std::find_if(prepare_requests_.begin(), prepare_requests_.end(),
+                                      [&](const auto& waiting) { return waiting.runtime_number == request.runtime_number; });
+     if (queued != prepare_requests_.end()) {
+@@ -720,7 +732,7 @@
+ void RuntimeHost::Play(std::uint32_t app_id, std::string setup_program, rt::OnlineLaunch online) {
+   {
+     std::lock_guard<std::mutex> lock(mutex_);
+-    if (stopping_) return;
++    if (stopping_ || snapshot_.portable_removal_pending || snapshot_.portable_removal_ready) return;
+     play_requests_.push_back({app_id, std::move(setup_program), std::move(online)});
+   }
+   wake_.notify_all();
+@@ -729,10 +741,29 @@
+ void RuntimeHost::Remove(std::uint32_t app_id, bool delete_saves) {
+   {
+     std::lock_guard<std::mutex> lock(mutex_);
+-    if (stopping_) return;
++    if (stopping_ || snapshot_.portable_removal_pending || snapshot_.portable_removal_ready) return;
+     remove_requests_.push_back({app_id, delete_saves, std::nullopt, ++next_work_order_});
+   }
+   wake_.notify_all();
++}
++
++bool RuntimeHost::PreparePortableRemoval() {
++  {
++    std::lock_guard<std::mutex> lock(mutex_);
++    if (!config_.portable_namespace || stopping_ || snapshot_.status != RuntimeHostStatus::kReady ||
++        snapshot_.portable_removal_pending || snapshot_.portable_removal_ready || snapshot_.handoff_ready ||
++        launch_poll_ || snapshot_.preparing_app || snapshot_.removing_app || !prepare_requests_.empty() ||
++        !play_requests_.empty() || !remove_requests_.empty() || !relocation_requests_.empty() ||
++        !maintenance_requests_.empty() || !home_handoff_requests_.empty() ||
++        !kept_delete_requests_.empty() || snapshot_.deleting_leftover_title) return false;
++    snapshot_.portable_removal_pending = true;
++    snapshot_.portable_removal_error.clear();
++    ++snapshot_.revision;
++    remove_requests_.push_back({0, false, std::nullopt, ++next_work_order_, true});
++  }
++  published_.notify_all();
++  wake_.notify_all();
++  return true;
+ }
+ 
+ void RuntimeHost::DeleteKeptBottle(std::uint32_t app_id) {
+@@ -797,7 +828,7 @@
+ void RuntimeHost::Maintain(std::uint32_t app_id, RuntimeMaintenance action) {
+   {
+     std::lock_guard<std::mutex> lock(mutex_);
+-    if (stopping_) return;
++    if (stopping_ || snapshot_.portable_removal_pending || snapshot_.portable_removal_ready) return;
+     maintenance_requests_.emplace_back(app_id, action);
+     snapshot_.maintenance[app_id] = {action, true, false, {}};
+     ++snapshot_.revision;
+@@ -1134,7 +1165,7 @@
+ 
+ bool RuntimeHost::HandOverForHome(std::uint32_t app, std::chrono::milliseconds limit) {
+   std::unique_lock<std::mutex> lock(mutex_);
+-  if (stopping_) return false;
++  if (stopping_ || snapshot_.portable_removal_pending || snapshot_.portable_removal_ready) return false;
+   home_handoff_requests_.push_back(app);
+   const auto target = ++home_handoffs_requested_;
+   wake_.notify_all();
+@@ -2262,7 +2293,7 @@
+ }
+ 
+ void RuntimeHost::PublishInstalls(const Composition& composition, const std::string& only) {
+-  const bool shared_ready=SyncBlenderSharedEnrollment(composition.repository.Snapshot());
++  const bool shared_ready=config_.portable_namespace || SyncBlenderSharedEnrollment(composition.repository.Snapshot());
+   // title_current, runtime_current, setup_other_kit, title_icon_current, title_icon_file
+   std::map<std::string, std::tuple<bool, bool, bool, bool, std::string>> checked;
+   if (!only.empty()) {
+@@ -2273,13 +2304,19 @@
+   }
+   std::vector<RuntimeInstallView> installs;
+   for (const auto& record : composition.repository.Snapshot()) {
++    if (config_.portable_namespace && composition.kit && composition.coordinator &&
++        record.state == rt::PreparationState::kReady)
++      (void)composition.coordinator->RefreshPortableRegistration(record, composition.storage, false);
+     RuntimeInstallView view;
+     view.install_id = record.install_id; view.runtime_number = record.runtime_number; view.title_id = record.title_id;
+     view.game = GameOf(record.game, record.runtime_number);
+-    view.install_path = record.install_path;
++    view.install_path = config_.portable_namespace ? HostPath(record.install_path).string() : record.install_path;
+     view.moving = record.journal && record.journal->operation == "remove-move";
+     view.republish_pending = !record.moved_from.empty();
+-    if (!record.data_root.empty()) view.prefix_root = record.data_root + "/library/prefixes/game";
++    if (!record.data_root.empty()) {
++      const auto prefix = record.data_root + "/library/prefixes/game";
++      view.prefix_root = config_.portable_namespace ? HostPath(prefix).string() : prefix;
++    }
+     view.state = record.state;
+     if (record.journal) view.step = record.journal->step;
+     view.recovery_pending = record.journal.has_value();
+@@ -2296,7 +2333,7 @@
+       view.title_current = files_current && composition.installer->TitleMetadataCurrent(record) && TitleNameCurrent(record) &&
+                            TitleVariableRefreshCurrent(composition, record);
+       const auto icon_file = GameIconFile(record);
+-      if (!icon_file.empty()) view.title_icon_file = record.install_path + "/" + icon_file;
++      if (!icon_file.empty()) view.title_icon_file = view.install_path + "/" + icon_file;
+       view.title_icon_current = TitleIconCurrent(composition, record, icon_file);
+       view.runtime_current = files_current && ArtifactsBound(composition.installer->ExpectedArtifacts(record), record);
+     } else if (composition.kit && SetupRestarts(record) && !view.moving) {
+@@ -3600,6 +3637,12 @@
+       result = rt::LaunchResult::Failure(rt::LaunchError::kNotFound, "This game has no PS5 title yet.");
+     } else if (const auto replaced = KitReplaced(c); !replaced.empty()) {
+       result = rt::LaunchResult::Failure(rt::LaunchError::kPreflight, replaced);
++    } else if (config_.portable_namespace && [&] {
++                 const auto pending = c.launch_journal->LoadPending();
++                 return !c.coordinator->RefreshPortableRegistration(*record, c.storage, pending.ok && !pending.session);
++               }()) {
++      result = rt::LaunchResult::Failure(rt::LaunchError::kPreflight,
++                                         "This game's PS5 Home registration is still being verified.");
+     } else if (record->state == rt::PreparationState::kReady && FilesChanged(*record)) {
+       // Its launch names the files from before the update: Prepare makes it again first.
+       result = rt::LaunchResult::Failure(rt::LaunchError::kPreflight,
+@@ -4478,6 +4521,7 @@
+ }
+ 
+ std::string RuntimeHost::RunPrepare(Composition& c, const RuntimePrepareRequest& request, bool* awaiting) {
++  if (config_.portable_namespace && request.install_path.empty()) return "The game's portable download folder is unavailable.";
+   if (!c.leftover_journals_known) return "The PS5 title removal records cannot be read; restart Playden before preparing games.";
+   if (!c.kit) return Snapshot().kit_reason;
+   if (const auto replaced = KitReplaced(c); !replaced.empty()) return replaced;
+@@ -4765,7 +4809,7 @@
+         if (!refused.empty()) return refused;
+         changed = changed || republished;
+       }
+-      if(request.runtime_number==365670&&!SyncBlenderSharedEnrollment(c.repository.Snapshot()))return "Blender shared-folder access could not be prepared.";
++      if(!config_.portable_namespace&&request.runtime_number==365670&&!SyncBlenderSharedEnrollment(c.repository.Snapshot()))return "Blender shared-folder access could not be prepared.";
+       return changed ? std::string{} : "This game is already prepared.";
+     }
+     if (existing->install_path != request.install_path)
+@@ -4930,7 +4974,7 @@
+     const auto current = c.records.Find(install_id);
+     if (!current) return "The preparation record disappeared.";
+     if (current->state == rt::PreparationState::kReady) {
+-      if(request.runtime_number==365670&&!SyncBlenderSharedEnrollment(c.repository.Snapshot()))return "Blender shared-folder access could not be prepared.";
++      if(!config_.portable_namespace&&request.runtime_number==365670&&!SyncBlenderSharedEnrollment(c.repository.Snapshot()))return "Blender shared-folder access could not be prepared.";
+       OpenGameFolders(c, *current);
+       return {};
+     }
+@@ -5366,7 +5410,8 @@
+ bool RuntimeHost::TitleListed(Composition& c, const std::string& title_id) {
+   if (c.coordinator->Inventory(title_id) != rt::TitleAvailability::kFree) return true;
+   struct stat info{};
+-  return lstat(HostPath("/user/app/" + title_id).c_str(), &info) == 0;
++  const auto native_path = "/user/app/" + title_id;
++  return lstat((config_.portable_namespace ? std::filesystem::path(native_path) : HostPath(native_path)).c_str(), &info) == 0;
+ }
+ 
+ void RuntimeHost::PublishKeptBottles(Composition& c) {
+@@ -5859,11 +5904,63 @@
+   if (kept_any) PublishKeptBottles(c);
+ }
+ 
++std::string RuntimeHost::RunPreparePortableRemoval(Composition& c) {
++  if (!c.repository.Loaded() || !c.leftover_journals_known || !c.repository.ForeignInstalls().empty() ||
++      !c.leftover_deletes.empty() || !c.blocked_leftover_titles.empty())
++    return "WinBrew could not verify every game Home entry.";
++  if (c.launch_journal) {
++    const auto pending = c.launch_journal->LoadPending();
++    if (!pending.ok || pending.session) return "Close any running Vapor game before preparing to uninstall.";
++  }
++  const auto records = c.repository.Snapshot();
++  const auto sources = platform::ManagedDirectory::Open(config_.homebrew_root, platform::DirectoryPolicy::kPrivate);
++  if (!sources) return "WinBrew's game title folder could not be checked.";
++  std::error_code scan_error;
++  for (std::filesystem::directory_iterator it(sources->path(), scan_error), end; !scan_error && it != end;
++       it.increment(scan_error)) {
++    const auto title = it->path().filename().string();
++    if (std::none_of(records.begin(), records.end(), [&](const auto& record) { return record.title_id == title; }))
++      return "A game title folder has no matching WinBrew install record.";
++  }
++  if (scan_error || !sources->Validate()) return "WinBrew's game title folder could not be checked.";
++  // Check every game before changing any registration. Each removal then uses
++  // the same durable retirement journal as the single-game operation.
++  for (const auto& record : records) {
++    if (!ps5::IsPlaydenGameTitle(record.title_id) ||
++        c.coordinator->Activity(record.title_id) != rt::NativeActivity::kStopped)
++      return "Close every Vapor game before preparing to uninstall.";
++    if (record.state == rt::PreparationState::kRemoving && record.journal &&
++        record.journal->operation == "remove-winbrew")
++      continue;
++    const auto owner = c.coordinator->QueryOwnership(record);
++    if (!owner.available || owner.collision || !owner.source_available || !owner.owned_manifest_matches)
++      return "WinBrew could not verify ownership of " + record.title_id + ".";
++    if (record.journal && record.journal->operation != "remove-winbrew")
++      return "Finish the pending changes to " + record.title_id + " before uninstalling WinBrew.";
++  }
++  for (const auto& record : records) {
++    if (Stopping()) return "Preparing to uninstall was interrupted. Reopen WinBrew to retry.";
++    if (const auto failure = RunRemove(c, record.runtime_number, false, false, true); !failure.empty())
++      return record.title_id + ": " + failure;
++  }
++  if (!c.repository.Loaded() || !c.repository.ReservedTitles().empty() ||
++      !std::filesystem::is_empty(sources->path(), scan_error) || scan_error || !sources->Validate())
++    return "WinBrew could not confirm that every game Home entry was removed.";
++  for (std::filesystem::directory_iterator it(config_.state_root, scan_error), end; !scan_error && it != end;
++       it.increment(scan_error)) {
++    const auto name = it->path().filename().string();
++    if (name.starts_with("portable-source-") && name.ends_with(".v1"))
++      return "A game Home entry still has a WinBrew registration receipt.";
++  }
++  if (scan_error) return "WinBrew's game registration receipts could not be checked.";
++  return {};
++}
++
+ // Removal of a game's PS5 title, journaled in its install record so an interrupted
+ // removal continues where it stopped: retire the title folder out of ShadowMount's
+ // scan root, unregister the title through the one-shot remover, keep or delete the
+ // bottle, then drop the record once the console no longer lists the title.
+-std::string RuntimeHost::RunRemove(Composition& c, std::uint32_t app, bool delete_saves, bool moving) {
++std::string RuntimeHost::RunRemove(Composition& c, std::uint32_t app, bool delete_saves, bool moving, bool whole_install) {
+   // After a failed write the records are unknown until read again, and an empty list would read
+   // as "no PS5 title": the game's files would then be deleted under a title that still exists.
+   if (!c.repository.Loaded()) {
+@@ -5880,6 +5977,8 @@
+     if (record.runtime_number == app) found = record;
+   if (!found) return {};  // no PS5 title: nothing to remove
+   auto record = *found;
++  if (!whole_install && record.journal && record.journal->operation == "remove-winbrew")
++    return "Finish preparing to uninstall WinBrew before managing this game.";
+   if (!config_.unregister_title) return "Removing PS5 titles is not available in this build.";
+   if (c.launch_journal) {
+     const auto pending = c.launch_journal->LoadPending();
+@@ -5913,7 +6012,8 @@
+     const auto operation = config_.uuid();
+     if (!operation) return "No secure random source for the removal.";
+     record.state = rt::PreparationState::kRemoving;
+-    record.journal = rt::PreparationJournal{*operation, delete_saves ? "remove-saves" : moving ? "remove-move" : "remove",
++    record.journal = rt::PreparationJournal{*operation, whole_install ? "remove-winbrew" :
++                                            delete_saves ? "remove-saves" : moving ? "remove-move" : "remove",
+                                             "retire"};
+     record.last_failure.reset();
+     if (auto failed = save("start"); !failed.empty()) return failed;
+@@ -5939,13 +6039,59 @@
+       " delete_saves=" + std::to_string(delete_saves));
+   const auto source = config_.homebrew_root / record.title_id;
+   if (record.journal->step == "retire") {
++    if (whole_install) {
++      const auto current = c.coordinator->ReportAvailability(record.title_id);
++      if (current.folder == rt::TitleAvailability::kUnknown ||
++          current.shadowmount.state == ps5::RegistrationState::kCollision ||
++          current.shadowmount.state == ps5::RegistrationState::kUnavailable)
++        return fail("source", "The game title's source could not be verified.");
++      if (current.folder == rt::TitleAvailability::kOccupied) {
++        const auto owner = c.coordinator->QueryOwnership(record);
++        if (!owner.available || owner.collision || !owner.source_available || !owner.owned_manifest_matches)
++          return fail("source", "WinBrew could not verify the game title's ownership.");
++      }
++    }
+     if (const auto failed = RetireTitle(c, record.title_id, record.journal->operation_id))
+       return fail(failed->code, failed->message);
+     if (auto failed = advance("unregister"); !failed.empty()) return failed;
+   }
+   if (record.journal->step == "unregister") {
+-    if (const auto failed = UnregisterTitle(c, record.title_id, record.journal->operation_id))
++    if (whole_install) {
++      const auto before = c.coordinator->ReportAvailability(record.title_id);
++      if (before.folder != rt::TitleAvailability::kFree || before.database == rt::TitleAvailability::kUnknown ||
++          before.activity != rt::NativeActivity::kStopped)
++        return fail("source", "The retired game title could not be verified.");
++      const auto retired = HostPath("/data/wine11/wine11-games") / ".vapor-title-trash" /
++                           (record.title_id + "-" + record.journal->operation_id);
++      if (before.database == rt::TitleAvailability::kOccupied &&
++          !c.coordinator->MatchesRetiredTitle(record.title_id, retired))
++        return fail("inventory", "The installed console title no longer matches WinBrew's record.");
++      if (before.shadowmount.state != ps5::RegistrationState::kAbsent) {
++        if (before.shadowmount.state != ps5::RegistrationState::kPending ||
++            before.shadowmount.reason != "folder-unavailable" || before.shadowmount.path != source.string())
++          return fail("source", "The console reports a different source for this title.");
++        if (!c.registry.RemoveManualSource(record.title_id).ok ||
++            c.registry.Query(record.title_id).state != ps5::RegistrationState::kAbsent)
++          return fail("manual-source", "The console has not confirmed removal of the game title's source. Retry to check.");
++      }
++      if (before.database == rt::TitleAvailability::kOccupied) {
++        if (!c.coordinator->MatchesRetiredTitle(record.title_id, retired) ||
++            c.coordinator->Activity(record.title_id) != rt::NativeActivity::kStopped)
++          return fail("inventory", "The installed console title no longer matches WinBrew's record.");
++        if (auto failed = advance("unregister-confirm"); !failed.empty()) return failed;
++        (void)c.registry.Unregister(record.title_id);
++      } else if (auto failed = advance("unregister-confirm"); !failed.empty()) {
++        return failed;
++      }
++    } else if (const auto failed = UnregisterTitle(c, record.title_id, record.journal->operation_id)) {
+       return fail(failed->code, failed->message);
++    } else if (auto failed = advance("bottle"); !failed.empty()) {
++      return failed;
++    }
++  }
++  if (record.journal->step == "unregister-confirm") {
++    if (TitleListed(c, record.title_id) || c.registry.Query(record.title_id).state != ps5::RegistrationState::kAbsent)
++      return fail("unregister-unconfirmed", "The console has not confirmed removal. Retry to check.");
+     if (auto failed = advance("bottle"); !failed.empty()) return failed;
+   }
+   if (record.journal->step == "bottle") {
+@@ -5992,10 +6138,28 @@
+     c.storage.Remove(RecipeRegistryFile(record.install_id));
+     c.registry_revisions.erase(record.install_id);
+   }
++  if (config_.portable_namespace) {
++    if (confirmed.inventory != rt::TitleAvailability::kFree ||
++        confirmed.source_path != rt::TitleAvailability::kFree ||
++        (whole_install && c.registry.Query(record.title_id).state != ps5::RegistrationState::kAbsent))
++      return fail("erase", "The console or the source folder still contains this PS5 title.");
++    std::string error;
++    if (!config_.remove_title_enrollment || !config_.remove_title_enrollment(record.title_id, &error))
++      return fail("title-enrollment", error.empty() ? "The retired PS5 title's enrollment could not be removed." : error);
++    // Keep the install journal until its staged source has been removed. A
++    // later retry rechecks native absence and can repeat enrollment removal.
++    if (const auto failed = DeleteRetiredTitle(record.title_id, record.journal->operation_id); !failed.empty())
++      return fail("title-files", failed);
++    const auto removed = c.storage.RemoveDurable("portable-source-" + record.title_id + ".v1");
++    if (!removed.ok() && removed.error() != playden::StorageError::kNotFound)
++      return fail("erase", "The portable title registration record could not be removed.");
++  }
+   const auto erased = c.repository.EraseAfterUnregister(record.install_id, confirmed);
+   if (!erased.ok()) return fail("erase", "The removal could not be completed: " + erased.message());
+   // The title is gone; a stale entry would only let a later title with its ID start early.
+-  if (const auto listed = SyncTitleAllowList(c); !listed.empty()) Log("remove allow-list: " + listed);
++  if (!config_.portable_namespace) {
++    if (const auto listed = SyncTitleAllowList(c); !listed.empty()) Log("remove allow-list: " + listed);
++  }
+   // The game's generated recipe (applied, or kept beside a community recipe) is made again from
+   // Steam's launch options on the next prepare.
+   {
+@@ -6012,8 +6176,7 @@
+     s.recipe_fallbacks.erase(record.runtime_number);
+     s.recipe_switch_failures.erase(record.runtime_number);
+   });
+-  // A normal uninstall's record is already erased; leftover failures keep their private journal.
+-  DeleteRetiredTitle(record.title_id, record.journal->operation_id);
++  if (!config_.portable_namespace) DeleteRetiredTitle(record.title_id, record.journal->operation_id);
+   PublishInstalls(c);
+   Log("remove complete install=" + record.install_id + " title=" + record.title_id);
+   c.retired_titles.insert(record.title_id);
+@@ -6161,8 +6324,12 @@
+         if (const auto lacks = KitLacksForRecipe(recipe, c.kit->view); lacks.empty()) shipped.push_back(recipe.id);
+         else Log("recipe " + recipe.id + " refused kit=" + c.kit->view.kit_id + " " + lacks);
+       }
+-      ww::steam_integration::ConfigureCs2Runtime(*installer, config_.runtime_dir);
+-      ww::steam_integration::ConfigureBlenderRuntime(*installer, config_.runtime_dir);
++      if (config_.portable_namespace) {
++        ww::steam_integration::ConfigurePortableCompatibility(*installer, config_.runtime_dir);
++      } else {
++        ww::steam_integration::ConfigureCs2Runtime(*installer, config_.runtime_dir);
++        ww::steam_integration::ConfigureBlenderRuntime(*installer, config_.runtime_dir);
++      }
+       installer->AcceptShippedRecipes(std::move(shipped));
+       // Community recipes resolve by their id's form (CommunityRecipeNamesGame); the object itself, and its game, are
+       // required only where a plan is built from it (RecipeOf).
+@@ -6265,6 +6432,13 @@
+       step("trash");
+       if (const auto listed = SyncTitleAllowList(c); !listed.empty()) Log("startup allow-list: " + listed);
+       step("allow-list");
++      if (config_.portable_namespace && c.kit) {
++        rt::StorageLaunchSessionJournal stored(c.storage);
++        const auto pending = stored.LoadPending();
++        if (pending.ok && !pending.session)
++          for (const auto& record : c.repository.Snapshot())
++            (void)c.coordinator->RefreshPortableRegistration(record, c.storage, true);
++      }
+       if (c.kit)
+         for (const auto& record : c.repository.Snapshot())
+           if (record.state == rt::PreparationState::kReady) {
+@@ -6633,6 +6807,16 @@
+     for (const auto& request : removals) {
+       const auto app = request.app;
+       const auto delete_saves = request.delete_saves;
++      if (request.portable_install) {
++        const auto failure = composition ? RunPreparePortableRemoval(*composition) : "The runtime services are unavailable.";
++        ClearWork();
++        Publish([&](RuntimeSnapshot& s) {
++          s.portable_removal_pending = false;
++          s.portable_removal_ready = failure.empty();
++          s.portable_removal_error = failure;
++        });
++        continue;
++      }
+       if (request.leftover) {
+         const auto& title = request.leftover->title.title_id;
+         Publish([&](RuntimeSnapshot& s) {
+--- a/src/platform/ps5/title_registry.h
++++ b/src/platform/ps5/title_registry.h
+@@ -16,8 +16,10 @@
+ class TitleRegistry {
+  public:
+   using Transport = std::function<std::optional<std::string>(const std::string&, const std::string&)>;
+-  explicit TitleRegistry(Transport transport) : transport_(std::move(transport)) {}
++  explicit TitleRegistry(Transport transport, std::string source_root = "/data/homebrew", bool portable = false)
++      : transport_(std::move(transport)), source_root_(std::move(source_root)), portable_(portable) {}
+   TitleRegistration Query(const std::string& title_id);
++  TitleRegistry WithSource(std::string root) const { return TitleRegistry(transport_, std::move(root), portable_); }
+   // For logs: "shadowmount=<version> api=<n>", or why ShadowMountPlus did not answer.
+   std::string DescribeVersion();
+   // Caller must independently check native install/source paths and establish
+@@ -30,6 +32,9 @@
+  private:
+   TitleResult Post(const std::string& route, const std::string& body);
+   Transport transport_;
++  std::string source_root_;
++  bool portable_;
+ };
+ bool IsPlaydenGameTitle(const std::string& title_id);
++bool IsPortableTitleSourceRoot(const std::string& root);
+ }  // namespace playden::ps5
+--- a/src/platform/ps5/title_registry.cpp
++++ b/src/platform/ps5/title_registry.cpp
+@@ -2,6 +2,8 @@
+ #include "steam/backend/json.h"
+ #include <cerrno>
+ #include <limits>
++#include <filesystem>
++#include <algorithm>
+ 
+ namespace playden::ps5 {
+ namespace {
+@@ -18,16 +20,29 @@
+   const auto* status = v.Find("status");
+   return status && status->AsUint64() == 0;
+ }
+-std::string SourceBody(const std::string& title) { return "{\"path\":\"/data/homebrew/" + title + "\"}"; }
++bool ValidSourceRoot(const std::string& root) {
++  const std::filesystem::path path(root);
++  return !root.empty() && root.back() != '/' && path.is_absolute() && path.lexically_normal() == path &&
++      std::none_of(root.begin(), root.end(), [](unsigned char c) { return c < 0x20 || c == '"' || c == '\\'; });
++}
++std::string SourceBody(const std::string& path) { return "{\"path\":\"" + path + "\"}"; }
+ }
+ bool IsPlaydenGameTitle(const std::string& title) {
+   return ValidTitleId(title) && title.compare(0, 6, "FAKE78") == 0;
++}
++bool IsPortableTitleSourceRoot(const std::string& root) {
++  if (!ValidSourceRoot(root)) return false;
++  const auto parts = std::filesystem::path(root);
++  const auto install = parts.parent_path().parent_path().parent_path().parent_path().parent_path();
++  return install.filename() == "PPSA77382" && install.parent_path().filename() == "homebrew" &&
++      (install / "userdata/app-state/wine11-steam/data/homebrew").string() == root;
+ }
+ TitleRegistration TitleRegistry::Query(const std::string& title) {
+   const auto unavailable = [](std::string reason) {
+     return TitleRegistration{RegistrationState::kUnavailable, {}, std::move(reason)};
+   };
+   if (!ValidTitleId(title)) return unavailable("title-id");
++  if (!ValidSourceRoot(source_root_)) return unavailable("source-root");
+   if (!transport_) return unavailable("no-transport");
+   const auto bytes = transport_("/api/v1/games", "{}");
+   if (!bytes) return unavailable("no-response");
+@@ -37,7 +52,7 @@
+   if (!Success(*v)) return unavailable("status");
+   const auto* games = v->Find("games");
+   if (!games || !games->is_array()) return unavailable("no-games");
+-  const auto source = "/data/homebrew/" + title;
++  const auto source = source_root_ + "/" + title;
+   TitleRegistration result{RegistrationState::kAbsent, {}, {}};
+   unsigned matches = 0;
+   for (const auto& game : games->array()) {
+@@ -50,25 +65,29 @@
+       continue;
+     }
+     if (id != title) continue;
+-    if (++matches > 1) return {RegistrationState::kCollision, path, {}};
+     if (path.empty()) return unavailable("no-path");
+     const auto managed = Flag(game, "managed");
+     if (!managed) return unavailable("no-managed");
+     // ShadowMount retains a removed title's row after its manual source,
+     // registration and directory are gone. This explicit tombstone is absent;
+     // the coordinator still checks the directory, native database and activity.
+-    if (!*managed && path == source &&
+-        Text(game, "runtime_path") == path && Text(game, "source_type") == "folder" &&
+-        Flag(game, "installed") == false && Flag(game, "mounted") == false &&
+-        Flag(game, "source_available") == false)
+-      continue;
++    const auto previous = std::filesystem::path(path);
++    const bool portable_tombstone = portable_ && previous.filename() == title &&
++        IsPortableTitleSourceRoot(previous.parent_path().string());
++    const bool tombstone = !*managed && Text(game, "runtime_path") == path &&
++        Text(game, "source_type") == "folder" && Flag(game, "installed") == false &&
++        Flag(game, "mounted") == false && Flag(game, "source_available") == false;
++    if (path != source && portable_tombstone && tombstone) continue;
++    if (++matches > 1) return {RegistrationState::kCollision, path, {}};
++    if (path == source && tombstone) continue;
+     if (path != source || !*managed)
+       result = {RegistrationState::kCollision, path, {}};
+     else {
+       const auto installed = Flag(game, "installed"), available = Flag(game, "source_available");
+       const auto type = Text(game, "source_type");
+       if (!installed || !available || type.empty()) return unavailable("incomplete-entry");
+-      result = {*installed && *available && type == "folder" ? RegistrationState::kReady : RegistrationState::kPending, path, {}};
++      result = {*installed && *available && type == "folder" ? RegistrationState::kReady : RegistrationState::kPending,
++                path, !*available && type == "folder" ? "folder-unavailable" : ""};
+     }
+   }
+   return result;
+@@ -108,7 +127,7 @@
+   if (existing.state == RegistrationState::kReady) return {true, 0, "registered"};
+   // Already submitted and waiting for its scan: never submit it again.
+   if (existing.state == RegistrationState::kPending) return {true, 0, "pending"};
+-  auto result = Post("/api/v1/manual/add", SourceBody(title));
++  auto result = Post("/api/v1/manual/add", SourceBody(source_root_ + "/" + title));
+   // No answer: the add may have happened. Report it as uncertain so the caller
+   // only queries from now on and never submits it again on its own.
+   if (!result.ok && result.code == EIO) return {false, ETIMEDOUT, "uncertain"};
+@@ -120,7 +139,8 @@
+ }
+ TitleResult TitleRegistry::RemoveManualSource(const std::string& title) {
+   if (!IsPlaydenGameTitle(title)) return {false, EINVAL, "title-id"};
+-  return Post("/api/v1/manual/remove", SourceBody(title));
++  if (!ValidSourceRoot(source_root_)) return {false, EINVAL, "source-root"};
++  return Post("/api/v1/manual/remove", SourceBody(source_root_ + "/" + title));
+ }
+ TitleResult TitleRegistry::Unregister(const std::string& title) {
+   if (!IsPlaydenGameTitle(title)) return {false, EINVAL, "title-id"};
+--- a/src/platform/ps5/native_coordinator.h
++++ b/src/platform/ps5/native_coordinator.h
+@@ -7,6 +7,7 @@
+ #include <memory>
+ #include <mutex>
+ 
++namespace playden { class Storage; }
+ namespace playden::ps5 {
+ struct TitleSourceObservation {
+   runtime::TitleAvailability availability = runtime::TitleAvailability::kUnknown;
+@@ -42,9 +43,14 @@
+   // The console's own inventory (app.db) only: ShadowMount's cache is left out
+   // because it does not refresh while any title, Playden included, runs.
+   runtime::TitleAvailability Inventory(const std::string& title_id);
++  bool MatchesRetiredTitle(const std::string& title_id, const std::filesystem::path& retired);
+   runtime::NativeActivity Activity(const std::string& title_id) override;
+   runtime::NativeStatus Query(const runtime::RuntimeInstall& record) override;
+   runtime::NativeStatus QueryOwnership(const runtime::RuntimeInstall& record) override;
++  // Records a positive registration or advances an exact, previously recorded move.
++  // Called by the portable host worker with its install-state lease.
++  bool RefreshPortableRegistration(const runtime::RuntimeInstall& record, const playden::Storage& storage,
++                                   bool repair);
+   // Caller owns the complete publication lease/receipt gate and a durably armed
+   // OWNER submission. This adapter never rearms or mutates OWNER on uncertain retry.
+   runtime::RegistrationResult Register(const runtime::RuntimeInstall& record) override;
+--- a/src/platform/ps5/native_coordinator.cpp
++++ b/src/platform/ps5/native_coordinator.cpp
+@@ -1,6 +1,7 @@
+ #include "platform/ps5/native_coordinator.h"
+ #include "platform/ps5/title_activity.h"
+ #include "platform/managed_directory.h"
++#include "platform/storage.h"
+ #include "steam/backend/json.h"
+ #include "runtime/publication_transaction.h"
+ #include <cerrno>
+@@ -16,10 +17,10 @@
+   return S_ISDIR(info.st_mode) && info.st_uid == geteuid() &&
+       ((info.st_mode & 07777) == 0700 || (info.st_mode & 07777) == 0755 || (info.st_mode & 07777) == 0777);
+ }
+-std::optional<std::string> ContentId(const std::filesystem::path& root, const std::string& title) {
+-  auto directory = platform::ManagedDirectory::Open(root / title / "sce_sys", platform::DirectoryPolicy::kApprovedTree);
++std::optional<std::string> ContentId(const std::filesystem::path& source, const std::string& title) {
++  auto directory = platform::ManagedDirectory::Open(source / "sce_sys", platform::DirectoryPolicy::kApprovedTree);
+   struct stat sce_sys{};
+-  if (!directory || lstat((root / title / "sce_sys").c_str(), &sce_sys) || !OwnedDirectoryMode(sce_sys)) return {};
++  if (!directory || lstat((source / "sce_sys").c_str(), &sce_sys) || !OwnedDirectoryMode(sce_sys)) return {};
+   const int fd = directory->OpenRegularFile("param.json", true);
+   if (fd < 0) return {};
+   struct stat before{}, after{}; std::string bytes; char buffer[4096]; bool ok = true;
+@@ -127,9 +128,123 @@
+ runtime::TitleAvailability Ps5NativeCoordinator::Inventory(const std::string& title) {
+   return IsPlaydenGameTitle(title) ? operations_.database(title).inventory : TitleAvailability::kUnknown;
+ }
++bool Ps5NativeCoordinator::MatchesRetiredTitle(const std::string& title, const std::filesystem::path& retired) {
++  if (!IsPlaydenGameTitle(title) || !IsPortableTitleSourceRoot(root_.string()) ||
++      retired.parent_path() != root_.parent_path() / "wine11/wine11-games/.vapor-title-trash" ||
++      !retired.filename().string().starts_with(title + "-")) return false;
++  struct stat info{};
++  if (lstat(retired.c_str(), &info) != 0 || !OwnedDirectoryMode(info)) return false;
++  const auto content = ContentId(retired, title);
++  const auto native = operations_.database(title);
++  return content && native.inventory == TitleAvailability::kOccupied && native.identity &&
++      native.identity->title_id == title && native.identity->content_id == *content &&
++      native.identity->metadata_path == "/user/app/" + title + "/sce_sys";
++}
+ runtime::NativeActivity Ps5NativeCoordinator::Activity(const std::string& title) {
+   return IsPlaydenGameTitle(title) ? operations_.activity(title) : runtime::NativeActivity::kUnknown;
+ }
++
++bool Ps5NativeCoordinator::RefreshPortableRegistration(const runtime::RuntimeInstall& record,
++                                                       const playden::Storage& storage, bool repair) {
++  using Stage = runtime::PreparationState;
++  const auto root = root_.string();
++  if (!IsPlaydenGameTitle(record.title_id) || !IsPortableTitleSourceRoot(root) ||
++      record.state != Stage::kReady || record.journal || !record.moved_from.empty()) return false;
++  const auto owner = records_.Find(record.install_id);
++  if (!owner || !runtime::SameRuntimeInstallIdentity(*owner, record) || owner->journal) return false;
++  const auto source = ReadTitleSource(root_, record.title_id);
++  if (!source.owned_directory) return false;
++  const auto path = (root_ / record.title_id).string();
++  const auto package = package_.InspectOwnership(record);
++  const auto content = ContentId(root_ / record.title_id, record.title_id);
++  if (!content || content->find_first_of("\r\n") != std::string::npos ||
++      !package.known || !package.manifest_matches || !package.title_staged ||
++      !package.mutable_bottle_owned || package.title_source_path != path) return false;
++
++  const auto valid_native = [&](const TitleDatabaseObservation& check) {
++    return check.inventory == TitleAvailability::kOccupied && check.identity &&
++        check.identity->title_id == record.title_id && check.identity->content_id == *content &&
++        check.identity->metadata_path == "/user/app/" + record.title_id + "/sce_sys";
++  };
++  const auto key = "portable-source-" + record.title_id + ".v1";
++  const auto suffix = "\n" + record.install_id + "\n" + *content + "\n";
++  const auto write = [&](const std::string& source_root, std::string_view step) {
++    const auto text = source_root + suffix + std::string(step) + "\n";
++    return storage.WriteDurable(key, playden::Bytes(text.begin(), text.end())).ok();
++  };
++  const auto receipt = storage.ReadDurable(key, 2048);
++  if (!receipt.ok() && receipt.error() != playden::StorageError::kNotFound) return false;
++  std::string previous, step;
++  if (receipt.ok()) {
++    const std::string text(receipt.value().begin(), receipt.value().end());
++    const auto split = text.find('\n');
++    previous = text.substr(0, split);
++    if (!IsPortableTitleSourceRoot(previous) || !text.starts_with(previous + suffix)) return false;
++    step = text.substr((previous + suffix).size());
++    if (step != "observed\n" && step != "retiring\n" && step != "unregistering\n") return false;
++  }
++  if (!repair && previous == root && step == "observed\n") return true;
++  const auto inventory = operations_.database(record.title_id);
++  const auto current = registry_.Query(record.title_id);
++  if (current.state == RegistrationState::kReady && valid_native(inventory))
++    return previous == root && step == "observed\n" ? true : write(root, "observed");
++
++  // A record of deletion alone is never a reason to reinstall a title.
++  if (!repair || previous.empty() || previous == root ||
++      Activity(record.title_id) != runtime::NativeActivity::kStopped) return false;
++  const auto old_path = std::filesystem::path(previous);
++  const auto old_app = old_path.parent_path().parent_path().parent_path().parent_path().parent_path();
++  const auto parent = platform::ManagedDirectory::Open(old_app.parent_path(), platform::DirectoryPolicy::kApprovedTree);
++  const auto old_install_absent = [&] {
++    struct stat old{};
++    return parent && !parent->InspectChild(old_app.filename().string(), &old) &&
++        errno == ENOENT && parent->Validate();
++  };
++  if (!old_install_absent()) return false;
++  const auto verified = package_.Inspect(record);
++  if (!verified.artifacts_valid || !verified.manifest_matches || verified.title_source_path != path) return false;
++  auto native = inventory;
++  auto refreshed = current;
++  if (native.inventory == TitleAvailability::kOccupied) {
++    // Revalidate through the old source namespace. A duplicate row, an image,
++    // and any surviving source are collisions, not moves.
++    if (!valid_native(native) || step == "unregistering\n") return false;
++    const bool at_previous_source = current.state == RegistrationState::kCollision &&
++        current.path == (old_path / record.title_id).string();
++    auto old_registry = registry_.WithSource(previous);
++    if (at_previous_source) {
++      const auto stale = old_registry.Query(record.title_id);
++      if (stale.state != RegistrationState::kPending || stale.reason != "folder-unavailable" ||
++          !old_install_absent() || !write(previous, "retiring") ||
++          !old_registry.RemoveManualSource(record.title_id).ok) return false;
++      step = "retiring\n";
++    } else if (step != "retiring\n" || current.state != RegistrationState::kAbsent) {
++      return false;
++    }
++    native = operations_.database(record.title_id);
++    refreshed = registry_.Query(record.title_id);
++    if (native.inventory == TitleAvailability::kOccupied) {
++      if (!valid_native(native) ||
++          (refreshed.state != RegistrationState::kAbsent &&
++           (refreshed.state != RegistrationState::kCollision || refreshed.path != current.path ||
++            old_registry.Query(record.title_id).state != RegistrationState::kPending)) ||
++          !old_install_absent() || Activity(record.title_id) != runtime::NativeActivity::kStopped ||
++          !write(previous, "unregistering")) return false;
++      // Do not resubmit an interrupted unregister. A later pass observes the
++      // native inventory and can add the new source after the old title is gone.
++      if (!old_registry.Unregister(record.title_id).ok) return false;
++      native = operations_.database(record.title_id);
++      refreshed = registry_.Query(record.title_id);
++    }
++  }
++  if (native.inventory != TitleAvailability::kFree || refreshed.state != RegistrationState::kAbsent ||
++      !old_install_absent() || Activity(record.title_id) != runtime::NativeActivity::kStopped) return false;
++  if (step == "observed\n" && current.state == RegistrationState::kAbsent) return false;
++  if (!write(previous, "unregistering") || !registry_.Register(record.title_id).ok) return false;
++  return registry_.Query(record.title_id).state == RegistrationState::kReady &&
++      valid_native(operations_.database(record.title_id)) && write(root, "observed");
++}
++
+ runtime::NativeStatus Ps5NativeCoordinator::Query(const runtime::RuntimeInstall& record) {
+   return QueryWith(record, true);
+ }
+@@ -153,7 +268,7 @@
+   }
+   const auto package = full_package ? package_.Inspect(record) : package_.InspectOwnership(record);
+   if (!package.known) return {};
+-  const auto content = source.owned_directory ? ContentId(root_, record.title_id) : std::nullopt;
++  const auto content = source.owned_directory ? ContentId(root_ / record.title_id, record.title_id) : std::nullopt;
+   // The ownership query asks whose title this is; kit artifacts matter only to the full one (launch, registration).
+   status.owned_manifest_matches = source.owned_directory && package.title_staged && package.manifest_matches &&
+       (!full_package || package.artifacts_valid) &&
+--- a/cmake/HomebrewUI.cmake
++++ b/cmake/HomebrewUI.cmake
+@@ -447,6 +447,10 @@
+     add_executable(homebrew_runtime_host_test "${CMAKE_SOURCE_DIR}/tests/homebrew_runtime_host_test.cpp")
+     target_link_libraries(homebrew_runtime_host_test PRIVATE playden_homebrew_runtime_host playden_runtime_artifact_hash)
+     add_test(NAME homebrew_runtime_host COMMAND homebrew_runtime_host_test "${CMAKE_SOURCE_DIR}/runtime")
++
++    add_executable(playden_portable_runtime_test "${CMAKE_SOURCE_DIR}/tests/playden_portable_runtime_test.cpp")
++    target_link_libraries(playden_portable_runtime_test PRIVATE playden_homebrew_runtime_host playden_runtime_artifact_hash)
++    add_test(NAME playden_portable_runtime COMMAND playden_portable_runtime_test "${CMAKE_SOURCE_DIR}/runtime")
+     add_executable(homebrew_installed_locations_test "${CMAKE_SOURCE_DIR}/tests/homebrew_installed_locations_test.cpp")
+     target_link_libraries(homebrew_installed_locations_test PRIVATE playden_homebrew_controller playden_runtime_artifact_hash)
+     add_test(NAME homebrew_installed_locations COMMAND homebrew_installed_locations_test "${CMAKE_SOURCE_DIR}/runtime")

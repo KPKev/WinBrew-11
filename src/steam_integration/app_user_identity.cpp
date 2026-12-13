@@ -18,11 +18,16 @@ bool path_join(char *out, size_t size, const char *a, const char *b) {
   return n > 0 && static_cast<size_t>(n) < size;
 }
 
-bool marker_present(const char *private_root) {
+bool marker_present(const char *private_root, uid_t app_uid, bool portable) {
   char path[1024];
   if (!path_join(path, sizeof path, private_root, kMarker)) return false;
   struct stat st{};
-  return lstat(path, &st) == 0 && S_ISREG(st.st_mode);
+  if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+  if (!portable) return true;
+  struct stat directory{};
+  return st.st_uid == app_uid && st.st_nlink == 1 && (st.st_mode & 07777) == 0600 &&
+      lstat(private_root, &directory) == 0 && S_ISDIR(directory.st_mode) &&
+      directory.st_uid == app_uid && (directory.st_mode & 07777) == 0700;
 }
 
 bool write_marker(const char *private_root) {
@@ -31,7 +36,10 @@ bool write_marker(const char *private_root) {
   const int fd = open(path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
   if (fd < 0) return false;
   static const char text[] = "WinBrew 11 runs as the app user; root-created files were handed over.\n";
-  const bool ok = write(fd, text, sizeof text - 1) == static_cast<ssize_t>(sizeof text - 1) && fsync(fd) == 0;
+  struct stat st{};
+  const bool ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
+      st.st_nlink == 1 && fchmod(fd, 0600) == 0 &&
+      write(fd, text, sizeof text - 1) == static_cast<ssize_t>(sizeof text - 1) && fsync(fd) == 0;
   return close(fd) == 0 && ok;
 }
 
@@ -39,6 +47,7 @@ bool write_marker(const char *private_root) {
 bool adopt_all(const AppUserPaths &paths, uid_t app_uid, ww::ownership::Stats &stats, bool dry_run) {
   using namespace ww::ownership;
   bool ok = adopt_tree(paths.private_root, app_uid, stats, true, dry_run);
+  if (paths.portable_state_only) return ok;
   char path[1024];
   // Vapor's games folder: back to the private mode Playden's checks require.
   if (path_join(path, sizeof path, paths.data_root, "wine11/wine11-games")) {
@@ -99,7 +108,7 @@ AppUserOutcome AdoptAndLower(uid_t original_euid, bool elevated, const AppUserPa
   if (getuid() != 0 || geteuid() != 0) { out.stage = AppUserStage::no_real_root; return out; }
   if (!paths.private_root || !*paths.private_root) { out.stage = AppUserStage::adopt_incomplete; out.error = EINVAL; return out; }
   bool apply_clean = true;
-  if (!marker_present(paths.private_root)) {
+  if (!marker_present(paths.private_root, original_euid, paths.portable_state_only)) {
     // 1. Plan: a read-only pass over everything. Anything unexpected (or no
     //    working way to change ownership) means no file is changed and the
     //    process keeps its current (root) behaviour.

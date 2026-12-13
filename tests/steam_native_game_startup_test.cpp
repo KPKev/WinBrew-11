@@ -27,8 +27,9 @@ NativeStartup::NativeStartup() = default;
 NativeStartup::~NativeStartup() = default;
 NativeBridge::NativeBridge(ww::Shell& shell) : shell_(shell) {}
 NativeBridge::~NativeBridge() { teardown.push_back(1); if (release_on_bridge_destroy) release = true; }
-bool NativeBridge::Start(const char*, int, const char*, int) { return true; }
-NativeStartupState NativeBridge::Tick() { return NativeStartupState::ready; }
+bool NativeBridge::Start(const char*, int, const char*, int, int) { return true; }
+NativeStartupState account_state = NativeStartupState::ready;
+NativeStartupState NativeBridge::Tick() { return account_state; }
 bool NativeBridge::StartGameHost(std::string dir, CoordinatedTitleList&, playden::ps5::TitleRegistry::Transport,
                                  NativeTitleLauncher, CloudLocationResolver resolver) {
   assert(dir == "/app0/runtime" && !resolver); host_started = true; return true;
@@ -91,4 +92,13 @@ int main() {
     assert(startup.Tick() == GameStartupState::failed);
   }
   assert((teardown == std::vector<int>{1}));
+  {
+    account_state = NativeStartupState::account_only;
+    NativeGameStartup startup(shell);
+    assert(startup.Start("/state", 1, "/ca", "/app0/runtime", [] {
+      assert(false && "Game storage unavailable, provisioning must not run");
+      return std::make_unique<Titles>();
+    }, registry, launch));
+    assert(startup.Tick() == GameStartupState::failed);
+  }
 }

@@ -38,7 +38,14 @@
     "tests/runtime_private_directories_native_policy_test.cpp",
     "tests/vapor_test_cleanup.h",
     "src/steam/backend/entitled_library.cpp",
-    "tests/entitled_library_test.cpp"
+    "tests/entitled_library_test.cpp",
+    "src/homebrew/runtime_host.hpp",
+    "src/platform/ps5/title_registry.h",
+    "src/platform/ps5/title_registry.cpp",
+    "cmake/HomebrewUI.cmake",
+    "tests/playden_portable_runtime_test.cpp",
+    "src/platform/ps5/native_coordinator.h"
   ],
-  "qualification": "PS5 startup/library/controls and native updater fixtures verified; final archive host transaction verified; live public GitHub download on PS5 untested"
+  "qualification": "PS5 startup/library/controls and native updater fixtures verified; final archive host transaction verified; live public GitHub download on PS5 untested",
+  "portable_patch_sha256": "7310db0cddac681ba818e8051caf2923a6e72e036181f6f6ec836c0bb081a506"
 }

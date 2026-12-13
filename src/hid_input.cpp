@@ -43,7 +43,7 @@ void HidInput::keyboard(Shell &shell, const uint8_t *state, uint64_t now) {
                    (key >= 0x3a && key <= 0x45))
                       ? 0
                       : key;
-      if (report.modifiers & 0x55)
+      if (report.modifiers & 0xdd)
         repeating = 0;
       next_repeat = now + 450000;
     }

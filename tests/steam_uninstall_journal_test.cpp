@@ -69,6 +69,18 @@ int main() {
     entry = resumed.Read(); assert(!resumed.Clear(entry));
     assert(resumed.Advance(entry, Phase::download_queued));
     entry = resumed.Read(); assert(resumed.Clear(entry)); assert(resumed.Read().phase == Phase::absent);
+    entry.phase = Phase::intent;
+    entry.home_delete = true;
+    assert(!resumed.Begin(entry));
+    entry.reinstall = false;
+    assert(!resumed.Begin(entry));
+    entry.account = 0;
+    assert(resumed.Begin(entry));
+    assert(resumed.Read().home_delete);
+    auto unsafe_rewrite = entry;
+    unsafe_rewrite.home_delete = false;
+    assert(!resumed.Advance(unsafe_rewrite, Phase::title_removed));
+    assert(resumed.Advance(entry, Phase::title_removed) && resumed.Read().home_delete);
     // Unknown or damaged state is never interpreted as permission to start.
     { std::ofstream damaged(paths->state.path() / "vapor-uninstall.v1"); damaged << "broken\n"; }
     assert(resumed.Read().phase == Phase::blocked);

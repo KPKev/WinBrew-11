@@ -21,6 +21,7 @@ struct NativeHostInputs {
   RedistFetch fetch_redist;
   // Optional until a pinned remover and its handoff have been admitted.
   std::function<playden::homebrew::TitleRemoverResult(const std::string&, const std::string&)> unregister_title;
+  bool portable_storage = false;
 };
 // Does not start the host or perform publication. The caller must supply an
 // immutable, verified package path and real console coordination callbacks.

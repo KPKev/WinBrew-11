@@ -59,6 +59,20 @@ int main() {
   assert(std::strlen(s.search) == 79);
   s.key(ww::Key::erase);
   assert(std::strlen(s.search) == 78);
+  s.activate(33);
+  s.physical_key(0x07, 0x08, 0);
+  assert(s.window == 0 && s.restored == 2);
+  s.physical_key(0x07, 0x80, 0);
+  assert(s.window == 2 && s.restored == 0);
+  s.physical_key(0x08, 0x08, 0);
+  assert(s.window == 1 && !s.file_games);
+  s.physical_key(0x0c, 0x08, 0);
+  assert(s.window == 2);
+  s.physical_key(0x16, 0x08, 0);
+  assert(s.start && s.text_target == ww::TextTarget::search && !s.search[0]);
+  s.dialog = true;
+  s.physical_key(0x08, 0x08, 0);
+  assert(s.dialog && s.window == 2);
   std::puts("PASS: search, launch intents, window controls/drag, calendar "
             "rollover, error handling, input bounds");
 }

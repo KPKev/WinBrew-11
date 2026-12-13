@@ -163,6 +163,10 @@ void Shell::tick() {
     steam->tick();
     sync_steam_selection();
     const auto state = steam->status();
+    if (steam_switch_pending && state.account != SteamAccount::signing_out) {
+      steam_switch_pending = false;
+      if (state.account == SteamAccount::signed_out) steam->sign_in();
+    }
     SteamDownload active;
     for (std::size_t i = 0; i < state.download_count; ++i) {
       SteamDownload candidate;
@@ -348,6 +352,16 @@ void Shell::panel(Rect r) {
 void Shell::draw() { desktop_ui(); }
 void Shell::activate(int id) {
   sync_steam_selection();
+  if (!dialog && window == 2 && settings_page == 4 && steam && id >= 4740 && id <= 4742) {
+    const auto state = steam->winbrew_removal_status();
+    if (state.available && !state.pending && !state.ready) {
+      if (id == 4741 && winbrew_removal_confirmation) steam->prepare_winbrew_removal();
+      winbrew_removal_confirmation = id == 4740;
+      focus = winbrew_removal_confirmation ? 4742 : 4740;
+    }
+    return;
+  }
+  winbrew_removal_confirmation = false;
   if(dialog && recycle_confirmation){
     if(id==60){recycle_confirmation=false;dialog=false;file_purge.cancel();}
     else if(id==61){
@@ -524,10 +538,14 @@ void Shell::activate(int id) {
       // Reset already queued the new detail request; keep its generation.
       steam_art_app = app; steam_art_width = steam_art_height = 0;
       steam_logo_width = steam_logo_height = 0; steam_art_fallback = false;
-      steam_description.clear(); steam_genres.clear();
+      steam_description.clear(); steam_genres.clear(); steam_store_notes.clear();
+      steam_show_store_notes = false; steam_details_complete = false;
       steam_news_state = SteamNewsState::pending; steam_news_title.clear();
       steam_news_feed.clear(); steam_news_description.clear(); steam_news_published = 0;
     }
+  } else if (id == 4011 && file_games && !steam_panel && !library_downloads &&
+             steam_selected_app && steam_art_app == steam_selected_app && !steam_store_notes.empty()) {
+    steam_show_store_notes = !steam_show_store_notes;
   } else if (id == 1152 && file_games) {
     begin_text(TextTarget::vapor_search);
   } else if (id == 1153 && file_games) {
@@ -667,7 +685,7 @@ void Shell::activate(int id) {
   } else if (id == 983 && steam && file_games) {
     const auto state = steam->status();
     if (state.remember_available && !state.remember_busy) steam->set_remember(!state.remember_enabled);
-  } else if (id == 970 && steam && file_games) {
+  } else if (id == 970 && file_games) {
     steam_panel = true;
   } else if (id == 971 && steam && file_games) {
     steam->sign_in(); steam_panel = true;
@@ -677,14 +695,17 @@ void Shell::activate(int id) {
     }
   } else if (id == 972 && steam && file_games) {
     steam->cancel();
-  } else if (id == 973 && steam && file_games) {
+  } else if ((id == 973 || id == 4010) && steam && file_games && steam_panel) {
+    const auto account = steam->status().account;
+    if (account != SteamAccount::online && account != SteamAccount::offline) return;
+    steam_switch_pending = id == 4010;
     steam->sign_out(); steam_panel = true;
     const auto state = steam->status().account;
     if (state == SteamAccount::signing_out || state == SteamAccount::signed_out) {
       steam_selection = -1; steam_scroll = 0;
     }
-  } else if (id == 974 && steam && file_games) {
-    steam_panel = false;
+  } else if (id == 974 && file_games) {
+    steam_switch_pending = false; steam_panel = false;
   } else if (id == 975 && steam && file_games) {
     steam_selection = -1; steam->refresh();
   } else if (id >= 1000 && id < 1020 && steam && file_games) {

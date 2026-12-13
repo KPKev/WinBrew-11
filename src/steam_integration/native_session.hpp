@@ -14,14 +14,15 @@ class NativeSession {
  public:
   // On a startup worker after elevation. ca_bundle must be a verified,
   // immutable packaged file that remains readable for the session lifetime.
-  // Returns null when private paths or the download lease cannot be acquired.
+  // A verified private account can start independently of the game volume.
   static std::unique_ptr<NativeSession> Create(const char* rebound_root,
                                                int anchored_fd,
                                                const char* ca_bundle,
-                                               int game_data_anchor = -1);
+                                               int game_data_anchor = -1, bool games_ready = true);
   ~NativeSession();
   NativeSession(const NativeSession&) = delete;
   NativeSession& operator=(const NativeSession&) = delete;
+  bool HasGameStorage() const;
   ww::SteamUi& ui();
   // Call on the application thread; the launch adapter must outlive this session.
   bool AttachReadyLaunch(ReadyLaunch* launch);

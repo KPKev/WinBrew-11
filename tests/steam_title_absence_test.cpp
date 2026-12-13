@@ -14,4 +14,27 @@ int main() {
     observation = TitleObservation::absent;
   }
   inputs.database = {}; assert(VerifyTitleAbsent("FAKE78008", inputs) == TitleObservation::unknown);
+  const auto absent = TitleObservation::absent, present = TitleObservation::present, unknown = TitleObservation::unknown;
+  assert(ObserveHomeTitle(absent, absent) == absent);
+  assert(ObserveHomeTitle(present, present) == present);
+  assert(ObserveHomeTitle(absent, present) == unknown);
+  assert(ObserveHomeTitle(present, absent) == unknown);
+  assert(ObserveHomeTitle(absent, unknown) == unknown);
+  assert(ObserveHomeTitle(unknown, absent) == unknown);
+  assert(ObserveManualTitle("installed\tFAKE78008\t/data/homebrew/FAKE78008\tGame\n", "FAKE78008") == present);
+  assert(ObserveManualTitle("deleted\tFAKE78008\t/data/homebrew/FAKE78008\tGame\n", "FAKE78008") == absent);
+  assert(ObserveManualTitle("deleted\tFAKE78008\t/mnt/ext0/homebrew/FAKE78008\tGame\n", "FAKE78008") == unknown);
+  const std::string portable = "/mnt/ext0/homebrew/PPSA77382/userdata/app-state/wine11-steam/data/homebrew";
+  assert(ObserveManualTitle("deleted\tFAKE78008\t" + portable + "/FAKE78008\tGame\n", "FAKE78008", portable) == absent);
+  assert(ObserveManualTitle("deleted\tFAKE78008\t/data/homebrew/FAKE78008\tGame\n", "FAKE78008", portable) == unknown);
+  const std::string old_portable = "/data/homebrew/PPSA77382/userdata/app-state/wine11-steam/data/homebrew";
+  const auto old_receipt = HomeRegistrationReceipt("FAKE78008", 4, 12, old_portable);
+  const auto moved_receipt = HomeRegistrationReceipt("FAKE78008", 4, 12, portable);
+  assert(old_receipt != moved_receipt);  // A same-volume move can preserve device and inode.
+  assert(moved_receipt == "FAKE78008 4 12\n" + portable + "/FAKE78008\n");
+  assert(HomeRegistrationReceipt("FAKE78008", 4, 12, "") == "FAKE78008 4 12\n");
+  assert(ObserveManualTitle("deleted\tFAKE78009\t/data/homebrew/FAKE78008\tGame\n", "FAKE78008") == unknown);
+  assert(ObserveManualTitle("deleted\tFAKE78008\t/data/homebrew/FAKE78008\tGame", "FAKE78008") == unknown);
+  assert(ObserveManualTitle("installed\tFAKE78008\t/data/homebrew/FAKE78008\n"
+                            "deleted\tFAKE78008\t/data/homebrew/FAKE78008\n", "FAKE78008") == unknown);
 }

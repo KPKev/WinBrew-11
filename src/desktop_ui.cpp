@@ -373,6 +373,24 @@ void Shell::settings_ui(Rect wr) {
     text(cx + 28, y + 551,
          "Independent software. Microsoft Windows is not installed.", 0,
          muted());
+    const auto removal = steam ? steam->winbrew_removal_status() : WinBrewRemovalStatus{};
+    if (removal.available) {
+      card(620, 130);
+      if (removal.ready) {
+        text(cx + 22, y + 636, "Ready to uninstall", 1, ink());
+        text(cx + 22, y + 674, "Close WinBrew, then remove its install folder.", 0, muted());
+      } else if (removal.pending) {
+        text(cx + 22, y + 642, "Removing Vapor game entries from PS5 Home...", 0, ink());
+      } else if (winbrew_removal_confirmation) {
+        text(cx + 22, y + 638, "Remove Vapor game entries from PS5 Home?", 0, ink());
+        text(cx + 22, y + 667, "Games and saves stay in the WinBrew folder until you delete it.", 0, muted());
+        button({cx + 22, y + 699, 172, 36}, 4741, "Prepare");
+        button({cx + 206, y + 699, 120, 36}, 4742, "Cancel");
+      } else {
+        text(cx + 22, y + 637, removal.message.empty() ? "Uninstall WinBrew" : removal.message.c_str(), 0, ink());
+        button({cx + 22, y + 684, 230, 40}, 4740, removal.message.empty() ? "Prepare to uninstall" : "Retry preparation");
+      }
+    }
   } else if (settings_page == 8) {
     controller_test_ui(wr);
   } else if (settings_page == 9) {
@@ -1159,11 +1177,11 @@ void Shell::desktop_ui() {
         button({left + 200, top + 359, 250, 42}, 4003, "Restart WinBrew", 1);
       button({bounds.x + bounds.w - 166, top + 359, 130, 42}, 60, "Close", 0);
     } else if (steam_manage_confirmation_app) {
-      text(596, 425, steam_manage_reinstall ? "Reinstall game" : "Remove game", 2, ink());
+      text(596, 425, steam_manage_reinstall ? "Reinstall game" : "Uninstall game", 2, ink());
       text(596, 480, "The game and its PS5 Home entry will be removed.", 0, ink());
       text(596, 512, steam_manage_reinstall ? "Saves are kept; the download will start again." : "Your saves and settings will be kept.", 0, ink());
       button({1025, 589, 130, 42}, 60, "Cancel", 0);
-      button({1170, 589, 150, 42}, 61, steam_manage_reinstall ? "Reinstall" : "Remove", 1);
+      button({1170, 589, 150, 42}, 61, steam_manage_reinstall ? "Reinstall" : "Uninstall", 1);
     } else if (steam_setup_confirmation_app) {
       text(596, 425, "Finish game setup", 2, ink());
       text(596, 480, "Close Vapor once so the PS5 can register this game.", 0, ink());

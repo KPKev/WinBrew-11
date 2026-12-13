@@ -254,6 +254,17 @@ void Shell::physical_key(uint16_t usage, uint8_t modifiers, uint32_t locks) {
   if(text_target==TextTarget::filename&&!dialog&&(usage==0x28||usage==0x58)){commit_text();return;}
   if(text_target==TextTarget::username&&!dialog&&(usage==0x28||usage==0x58)){commit_text();return;}
   if(!dialog&&(text_target==TextTarget::file_address||text_target==TextTarget::file_search||text_target==TextTarget::file_rename)&&(usage==0x28||usage==0x58)){commit_text();return;}
+  if (modifiers & 0x88) {
+    if ((modifiers & 0x77) || dialog || file_properties || file_rename_prompt ||
+        notepad_modal() || paint.modal() || sheet_prompt) return;
+    switch (usage) {
+      case 0x07: activate(48); break; // Win+D: show or restore the desktop.
+      case 0x08: activate(32); break; // Win+E: File Explorer.
+      case 0x0c: activate(33); break; // Win+I: Settings.
+      case 0x16: activate(41); break; // Win+S: Search.
+    }
+    return;
+  }
   if(file_browser_key(usage,modifiers))return;
   bool shift = (modifiers & 0x22) != 0, control = (modifiers & 0x11) != 0;
   if(notepad_modal() && control && !((usage==4||usage==6||usage==0x1b||usage==0x19) && text_target==TextTarget::filename))return;

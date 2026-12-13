@@ -138,6 +138,12 @@ g++ -std=c++20 -O2 -pthread -Ivendor/playden-source/src vendor/playden-source/sr
 ./build/steam-download-guard-test
 g++ -std=c++20 -O2 -pthread -Ivendor/playden-source/src src/steam_integration/native_paths.cpp vendor/playden-source/src/platform/managed_directory.cpp vendor/playden-source/src/platform/managed_file_lock.cpp tests/steam_native_paths_test.cpp -o build/steam-native-paths-test
 ./build/steam-native-paths-test
+g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -Ivendor/playden-source/src src/steam_integration/native_paths.cpp src/steam_integration/portable_state_migration.cpp vendor/playden-source/src/platform/managed_directory.cpp vendor/playden-source/src/platform/managed_file_lock.cpp vendor/playden-source/src/platform/storage.cpp vendor/playden-source/src/platform/durable_storage.cpp vendor/playden-source/src/platform/effective_uid.cpp vendor/playden-source/src/steam/session_store.cpp tests/portable_state_migration_test.cpp -o build/portable-state-migration-test
+g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -Ivendor/playden-source/src src/steam_integration/native_paths.cpp src/steam_integration/portable_game_migration.cpp vendor/playden-source/src/platform/managed_directory.cpp vendor/playden-source/src/platform/managed_file_lock.cpp vendor/playden-source/src/platform/storage.cpp vendor/playden-source/src/platform/durable_storage.cpp vendor/playden-source/src/platform/effective_uid.cpp vendor/playden-source/src/library/store.cpp tests/portable_game_migration_test.cpp -o build/portable-game-migration-test
+build/portable-game-migration-test
+./build/portable-state-migration-test
+g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -Ivendor/playden-source/src src/steam_integration/native_paths.cpp src/steam_integration/portable_game_migration.cpp vendor/playden-source/src/platform/managed_directory.cpp vendor/playden-source/src/platform/managed_file_lock.cpp vendor/playden-source/src/platform/storage.cpp vendor/playden-source/src/platform/durable_storage.cpp vendor/playden-source/src/platform/effective_uid.cpp vendor/playden-source/src/library/store.cpp tests/portable_game_migration_test.cpp -o build/portable-game-migration-test
+build/portable-game-migration-test
 g++ -std=c++20 -O2 -pthread src/steam_integration/remember_setting.cpp tests/steam_remember_setting_test.cpp -o build/steam-remember-setting-test
 ./build/steam-remember-setting-test
 python3 tools/prepare-steam-session-experiment.py build/steam-guarded-session.cpp

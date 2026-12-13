@@ -26,6 +26,12 @@ class BackendUpdateProvider {
   virtual bool Install() = 0;
   virtual std::function<bool()> RestartAction(bool rollback) = 0;
 };
+struct WinBrewRemovalStatus {
+  bool available = false;
+  bool pending = false;
+  bool ready = false;
+  std::string message;
+};
 struct SteamStatus {
   SteamAccount account = SteamAccount::signed_out;
   SteamLibrary library = SteamLibrary::empty;
@@ -78,7 +84,8 @@ inline const char *steam_controls_hint(SteamControls c) {
 inline SteamControls steam_controls_next(SteamControls c) { return SteamControls((int(c) + 1) % 4); }
 struct SteamArtwork {
   std::vector<std::uint8_t> hero, logo;
-  std::string description, genres;
+  bool hero_unavailable = false, details_complete = false;
+  std::string description, genres, store_notes;
   SteamNewsState news_state = SteamNewsState::pending;
   std::string news_title, news_feed, news_description;
   std::uint64_t news_published = 0;
@@ -124,6 +131,8 @@ class SteamUi {
   virtual BackendUpdateStatus backend_update_status() const { return {}; }
   virtual bool check_backend_updates() { return false; }
   virtual bool install_backend_update() { return false; }
+  virtual WinBrewRemovalStatus winbrew_removal_status() const { return {}; }
+  virtual bool prepare_winbrew_removal() { return false; }
   // The returned action owns the staged updater and runs only after every
   // account/download/runtime worker has stopped. No rendering-time app swap.
   virtual std::function<bool()> backend_restart_action(bool rollback = false) { return {}; }

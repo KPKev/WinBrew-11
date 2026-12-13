@@ -38,7 +38,7 @@ struct Host : TitleRemovalHost {
   std::shared_ptr<homebrew::RuntimeSnapshot> state = std::make_shared<homebrew::RuntimeSnapshot>();
   int removed = 0;
   std::shared_ptr<const homebrew::RuntimeSnapshot> Snapshot() const override { return state; }
-  void Remove(std::uint32_t app) override { assert(app == 365670); ++removed; }
+  void Remove(std::uint32_t app, bool delete_saves) override { assert(!delete_saves); assert(app == 365670); ++removed; }
 };
 struct Ops : UninstallOperations {
   bool reinstall = false; std::uint64_t account = 0;

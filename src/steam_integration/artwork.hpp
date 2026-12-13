@@ -67,6 +67,8 @@ class ArtworkService final : public ArtworkSource {
   std::mutex cache_mutex_;
   std::set<std::string> rejected_cache_;
   std::atomic<std::uint64_t> cache_epoch_{0};
+  playden::steam::HttpResponse FetchStoreHeader(playden::steam::HttpClient&, const std::atomic<bool>&,
+      std::uint32_t app, const char* kind, std::uint64_t epoch);
   playden::steam::HttpResponse Fetch(playden::steam::HttpClient&, const playden::steam::HttpRequest&,
       const std::atomic<bool>&, std::uint32_t app, const char* kind, std::uint64_t epoch);
   void RejectCache(std::uint32_t app, const char* kind);

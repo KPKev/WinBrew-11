@@ -29,8 +29,7 @@ bool EnsureLock(const ManagedDirectory& directory, const char* name) {
 }
 }
 
-std::optional<NativePaths> PrepareNativePaths(const char* rebound_root, int anchored_fd,
-                                               int data_anchor, const char* data_path) {
+std::optional<NativeAccountPaths> PrepareNativeAccountPaths(const char* rebound_root, int anchored_fd) {
   if (!rebound_root || anchored_fd < 0) return std::nullopt;
   struct stat anchor{}, named{};
   if (fstat(anchored_fd, &anchor) != 0 || !S_ISDIR(anchor.st_mode)) return std::nullopt;
@@ -41,8 +40,22 @@ std::optional<NativePaths> PrepareNativePaths(const char* rebound_root, int anch
   if (!state || !state->Sync() || !root->Sync() || !EnsureLock(*state, "wine11-state.lock")) return std::nullopt;
   auto lease = ManagedFileLock::Acquire(*state, "wine11-state.lock", LockMode::kPublisher);
   if (!lease) return std::nullopt;
+  return NativeAccountPaths{std::move(*state), std::move(*lease)};
+}
+
+std::optional<NativePaths> PrepareNativePaths(const char* rebound_root, int anchored_fd,
+                                               int data_anchor, const char* data_path) {
+  auto account = PrepareNativeAccountPaths(rebound_root, anchored_fd);
+  if (!account) return std::nullopt;
+  auto& state = account->state;
   std::optional<ManagedDirectory> games;
-  if (data_anchor >= 0) {
+  if (data_anchor == kPortableStorage) {
+    auto data = state.OpenChild("data", DirectoryPolicy::kPrivate, true);
+    auto wine = data ? data->OpenChild("wine11", DirectoryPolicy::kPrivate, true) : std::nullopt;
+    if (!wine || !wine->Sync() || !data->Sync()) return std::nullopt;
+    games = wine->OpenChild("wine11-games", DirectoryPolicy::kPrivate, true);
+    if (!games || !wine->Sync()) return std::nullopt;
+  } else if (data_anchor >= 0) {
     if (!data_path || !*data_path) return std::nullopt;
     struct stat data_anchored{}, data_observed{}, wine_info{};
     auto data = ManagedDirectory::Open(data_path, DirectoryPolicy::kApprovedTree);
@@ -57,13 +70,13 @@ std::optional<NativePaths> PrepareNativePaths(const char* rebound_root, int anch
     if (!games || fstat(games->fd(), &games_info) || (games_info.st_mode & 07777) != 0700 ||
         !wine->Sync() || !data->Sync()) return std::nullopt;
   } else {
-    games = state->OpenChild("wine11-games", DirectoryPolicy::kPrivate, true);
+    games = state.OpenChild("wine11-games", DirectoryPolicy::kPrivate, true);
   }
-  if (!games || !games->Sync() || !state->Sync() || !EnsureLock(*games, "wine11-install.lock") ||
-      !state->Validate() || !lease->Validate(*state, "wine11-state.lock")) return std::nullopt;
-  return NativePaths{std::move(*state), std::move(*lease), std::move(*games)};
+  if (!games || !games->Sync() || !state.Sync() || !EnsureLock(*games, "wine11-install.lock") ||
+      !state.Validate() || !account->state_lease.Validate(state, "wine11-state.lock")) return std::nullopt;
+  return NativePaths{std::move(*account), std::move(*games)};
 }
-std::optional<bool> HasSavedSteamSession(const NativePaths& paths) {
+std::optional<bool> HasSavedSteamSession(const NativeAccountPaths& paths) {
   if (!paths.state.Validate() || !paths.state_lease.Validate(paths.state, "wine11-state.lock")) return {};
   int fd = paths.state.OpenRegularFile("session.v1", true, 0600);
   if (fd < 0) {

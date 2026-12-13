@@ -9,7 +9,7 @@ using namespace std::chrono_literals;
 struct Host : TitleRemovalHost {
   std::shared_ptr<RuntimeSnapshot> snapshot = std::make_shared<RuntimeSnapshot>(); int requests = 0;
   std::shared_ptr<const RuntimeSnapshot> Snapshot() const override { return snapshot; }
-  void Remove(std::uint32_t app) override { assert(app == 365670); ++requests; }
+  void Remove(std::uint32_t app, bool delete_saves) override { assert(!delete_saves); assert(app == 365670); ++requests; }
 };
 struct Ops : UninstallOperations {
   UninstallJournal::Entry entry; bool claim = false; int claims = 0;
